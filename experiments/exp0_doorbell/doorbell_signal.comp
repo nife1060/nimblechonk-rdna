@@ -1,0 +1,62 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32Buf {
+    uint data[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer F32Buf {
+    float data[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t dst_addr;     // host-mapped router/latent payload buffer (n floats)
+    uint64_t flag_addr;    // host-mapped u32 completion flag
+    uint64_t run_if_addr;  // optional device u32 run_if word (0 = unconditional)
+    uint n;                // payload float count (e.g. 256 = 1 KB)
+    uint seq;              // sequence value to publish into flag
+    uint layer_idx;        // deterministic pattern seed
+    uint use_vmm;          // 1 = VMM release+makeAvailable, 0 = plain coherent + barrier
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.run_if_addr != 0ul) {
+        U32Buf run_buf = U32Buf(pc.run_if_addr);
+        uint r = atomicLoad(run_buf.data[0], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+        if (r != 1u) return;
+    }
+
+    F32Buf dst = F32Buf(pc.dst_addr);
+    for (uint i = tid; i < pc.n; i += 256u) {
+        // Deterministic bit-exact float in [1.0, 2.0) tied to (seq, layer_idx, i)
+        uint bits = (pc.seq * 2654435761u) ^ (pc.layer_idx * 40503u) ^ (i * 2246822519u);
+        dst.data[i] = uintBitsToFloat(0x3F800000u | (bits & 0x007FFFFFu));
+    }
+
+    // Ensure all 4 waves in this workgroup complete their stores before thread 0 publishes flag
+    if (pc.use_vmm != 0u) {
+        memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    } else {
+        memoryBarrierBuffer();
+    }
+    barrier();
+
+    if (tid == 0u) {
+        if (pc.use_vmm != 0u) {
+            memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+        U32Buf flag = U32Buf(pc.flag_addr);
+        if (pc.use_vmm != 0u) {
+            atomicStore(flag.data[0], pc.seq, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        } else {
+            flag.data[0] = pc.seq;
+            memoryBarrierBuffer();
+        }
+    }
+}

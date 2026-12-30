@@ -1,0 +1,90 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// DSA Indexer Score Computation (FP32 or FP8 IK cache):
+//   score[b][j] = sum_{g=0..ih-1} (ikw[b][id + g] / sqrt(id * ih)) * max(dot(iq[b][g], IK[j]), 0.0)
+// Grid: (ceil(L / 8), B, 1), Local: 256 threads (8 keys/WG, 32 lanes/key).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t iq_addr;     // [B][ih * id] F32
+    uint64_t ikw_addr;    // [B][id + ih] F32
+    uint64_t ik_addr;     // FP32: IK[max_ctx][id] | FP8: IK8[max_ctx][ik8_stride]
+    uint64_t scores_addr; // [B][max_ctx] F32
+    uint id;
+    uint ih;
+    uint pos0;
+    uint max_ctx;
+    uint ik8_stride;
+    uint fp8;
+    uint pad0;
+    uint pad1;
+} pc;
+
+shared float s_e4m3[256];
+shared float s_w[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.fp8 != 0u) s_e4m3[tid] = decode_e4m3(tid);
+
+    uint b = gl_WorkGroupID.y;
+    uint L = pc.pos0 + b + 1u;
+    uint id = pc.id, ih = pc.ih;
+
+    if (tid < ih) {
+        F32RO ikw = F32RO(pc.ikw_addr + uint64_t(b) * uint64_t(id + ih) * 4ul);
+        s_w[tid] = ikw.data[id + tid] * inversesqrt(float(id * ih));
+    }
+    barrier();
+
+    uint k_in_wg = tid >> 5u; // 0..7
+    uint lane32 = tid & 31u;  // 0..31
+    uint j = gl_WorkGroupID.x * 8u + k_in_wg;
+    if (j >= L) return;
+
+    float k_sc = 1.0;
+    uint id4 = (id + 3u) & ~3u;
+    U8RO ik8 = U8RO(pc.ik_addr + uint64_t(j) * uint64_t(pc.ik8_stride));
+    F32RO ikf = F32RO(pc.ik_addr + uint64_t(j) * uint64_t(id) * 4ul);
+    if (pc.fp8 != 0u) {
+        uint sb = uint(ik8.data[id4]);
+        k_sc = (sb != 0u) ? uintBitsToFloat(sb << 23u) : 0.0;
+    }
+
+    // Load lane's dims of IK[j] into registers (id <= 256 -> <= 8 dims/lane)
+    float kv[8];
+    uint n_d = (id + 31u) >> 5u;
+    for (uint e = 0u; e < n_d; ++e) {
+        uint d = lane32 + e * 32u;
+        if (d < id) {
+            kv[e] = (pc.fp8 != 0u) ? (s_e4m3[uint(ik8.data[d])] * k_sc) : ikf.data[d];
+        } else {
+            kv[e] = 0.0;
+        }
+    }
+
+    F32RO iq_b = F32RO(pc.iq_addr + uint64_t(b) * uint64_t(ih * id) * 4ul);
+    float total = 0.0;
+    for (uint g = 0u; g < ih; ++g) {
+        float dot = 0.0;
+        for (uint e = 0u; e < n_d; ++e) {
+            uint d = lane32 + e * 32u;
+            if (d < id) dot = fma(iq_b.data[g * id + d], kv[e], dot);
+        }
+        dot += subgroupShuffleXor(dot, 16u);
+        dot += subgroupShuffleXor(dot, 8u);
+        dot += subgroupShuffleXor(dot, 4u);
+        dot += subgroupShuffleXor(dot, 2u);
+        dot += subgroupShuffleXor(dot, 1u);
+        if (lane32 == 0u && dot > 0.0) {
+            total = fma(s_w[g], dot, total);
+        }
+    }
+
+    if (lane32 == 0u) {
+        F32Buf(pc.scores_addr + uint64_t(b) * uint64_t(pc.max_ctx) * 4ul).data[j] = total;
+    }
+}

@@ -16,13 +16,20 @@
 #include "common/program_dir.h"
 #include "common/version.h"
 #include "config/yaml_config.h"
+#include "kernels/gpu/arch_dispatch.h"
+#include "kernels/gpu/cuda.h"
 #include "kernels/gpu/graph.h"
 #include "telemetry/reporter.h"
 #include "update/updater.h"
 #include "vision/img_decode.h"
 #include <sys/stat.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <sys/statvfs.h>
 #include <unistd.h>
+#endif
 
 using namespace nc;
 
@@ -86,7 +93,7 @@ static std::string get_exe_dir() {
 }
 
 static std::string parent_dir(const std::string& d) {
-    size_t cut = d.find_last_of('/');
+    size_t cut = d.find_last_of("/\\");
     return cut == std::string::npos ? "." : d.substr(0, cut);
 }
 
@@ -342,22 +349,53 @@ static int cmd_doctor(const NimbleConfig& cfg, const std::string& cfg_src, const
            cpu_has_avx512() ? "yes" : "no",
            cpu_has_avx512_bf16() ? "yes" : "no",
            cpu_has_avxvnni() ? "yes" : "no");
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    GlobalMemoryStatusEx(&ms);
+    double ram_total = (double)ms.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
+#else
     double ram_total = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGESIZE) / (1024.0 * 1024.0 * 1024.0);
+#endif
     double ram_avail = nc_platform_mem_available_gib();
     printf("  Host RAM:   %.2f GiB total, %.2f GiB available\n", ram_total, ram_avail);
 
     std::string ckpt = expand_yaml_string(cfg.model.checkpoint);
+#ifdef _WIN32
+    struct _stat64 st{};
+    auto stat_ok = [](const std::string& p, struct _stat64& out) { return _stat64(p.c_str(), &out) == 0; };
+#else
     struct stat st{};
-    printf("  Model dir:  %s (%s)\n", ckpt.c_str(), stat(ckpt.c_str(), &st) == 0 ? "found" : "MISSING");
+    auto stat_ok = [](const std::string& p, struct stat& out) { return stat(p.c_str(), &out) == 0; };
+#endif
+    const bool ckpt_found = stat_ok(ckpt, st);
+    printf("  Model dir:  %s (%s)\n", ckpt.c_str(), ckpt_found ? "found" : "MISSING");
     std::string ef2 = ckpt + "/experts2.ncx";
-    if (stat(ef2.c_str(), &st) == 0) {
+    if (stat_ok(ef2, st)) {
         printf("  experts2:   %.2f GiB (%s)\n", (double)st.st_size / (1024.0 * 1024.0 * 1024.0), ef2.c_str());
     }
     std::string vis = ckpt + "/vision.safetensors";
-    printf("  vision:     %s\n", stat(vis.c_str(), &st) == 0 ? "present (CPU Pixtral ViT)" : "not installed");
+    printf("  vision:     %s\n", stat_ok(vis, st) ? "present (CPU Pixtral ViT)" : "not installed");
 
+    const char* df_target = ckpt_found ? ckpt.c_str() : root_d.c_str();
+#ifdef _WIN32
+    ULARGE_INTEGER avail_b{};
+    if (GetDiskFreeSpaceExA(df_target, &avail_b, nullptr, nullptr)) {
+        double free_gib = (double)avail_b.QuadPart / (1024.0 * 1024.0 * 1024.0);
+        printf("  Disk free:  %.2f GiB (%s)\n", free_gib, df_target);
+    }
+    printf("  GPU:\n");
+    try {
+        gpu::init();
+        printf("    %s | %s\n", gpu::device_name(), gpu::kernel_profile_desc().c_str());
+        printf("    VRAM: %.2f GiB total, %.2f GiB free\n",
+               (double)gpu::mem_total() / (1024.0 * 1024.0 * 1024.0),
+               (double)gpu::mem_free() / (1024.0 * 1024.0 * 1024.0));
+    } catch (const std::exception& ex) {
+        printf("    (Vulkan GPU unavailable: %s)\n", ex.what());
+    }
+#else
     struct statvfs vfs{};
-    const char* df_target = stat(ckpt.c_str(), &st) == 0 ? ckpt.c_str() : root_d.c_str();
     if (statvfs(df_target, &vfs) == 0) {
         double free_gib = (double)vfs.f_bavail * (double)vfs.f_frsize / (1024.0 * 1024.0 * 1024.0);
         printf("  Disk free:  %.2f GiB (%s)\n", free_gib, df_target);
@@ -366,6 +404,7 @@ static int cmd_doctor(const NimbleConfig& cfg, const std::string& cfg_src, const
     fflush(stdout);
     int rc = system("nvidia-smi --query-gpu=name,driver_version,memory.total,memory.free --format=csv,noheader 2>/dev/null | sed 's/^/    /'");
     if (rc != 0) printf("    (nvidia-smi unavailable)\n");
+#endif
     printf("  Telemetry:  %s | extended=%s | endpoint=%s\n",
            cfg.telemetry.offline ? "offline" : "online",
            cfg.telemetry.extended ? "on" : "off",
@@ -379,7 +418,9 @@ static int cmd_doctor(const NimbleConfig& cfg, const std::string& cfg_src, const
 int main(int argc, char** argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+#ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
+#endif
     pin_start_dir(true);
 
     CliArgs a = parse_cli(argc, argv);

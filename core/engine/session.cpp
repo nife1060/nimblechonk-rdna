@@ -78,16 +78,21 @@ static u64 row_bytes(const Hdr& h) {
 // sizes do not fit in 62 bits. The header fields must be within the plausibility bounds of open_checked.
 static bool plan_bytes(const Hdr& h, u64* out) {
     typedef unsigned __int128 u128;
-    const u128 P = h.piece_bytes;
+    const u64 P = h.piece_bytes;
     u128 t = HDR_BYTES;
-    auto blob = [&](u128 total, u128 count) { t += count * (total + 4 * ((total + P - 1) / P)); };
-    blob((u128)(u32)h.n_tokens * 4, 1);
+    auto ceil_div64 = [](u64 a, u64 b) -> u64 { return a == 0 ? 0 : 1 + (a - 1) / b; };
+    auto blob = [&](u64 total, u64 count) {
+        t += (u128)count * ((u128)total + (u128)4 * ceil_div64(total, P));
+    };
+    blob((u64)(u32)h.n_tokens * 4, 1);
     blob(h.extra_bytes, 1);
-    blob((u128)h.g_floats * 4, (u128)(u32)h.n_gdp);
-    const u128 bpt = row_bytes(h), rpc = h.rows_per_chunk;
+    if (h.g_floats > (UINT64_MAX >> 2)) return false;
+    blob(h.g_floats * 4, (u64)(u32)h.n_gdp);
+    const u128 bpt = row_bytes(h);
+    const u64 rpc = h.rows_per_chunk;
     for (int c = 0; c < h.n_att; c++) {
-        const u128 rows = (u128)(u32)h.a_rows[c];
-        t += rows * bpt + 4 * ((rows + rpc - 1) / rpc);
+        const u64 rows = (u64)(u32)h.a_rows[c];
+        t += (u128)rows * bpt + (u128)4 * ceil_div64(rows, rpc);
     }
     if (t >> 62) return false;
     *out = (u64)t;

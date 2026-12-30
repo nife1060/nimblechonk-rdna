@@ -2,8 +2,13 @@
 #include "telemetry/reporter.h"
 
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -23,11 +28,19 @@ namespace nc {
 
 namespace {
 
+void atomic_replace_file(const std::string& tmp, const std::string& dst) {
+#ifdef _WIN32
+    MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+    rename(tmp.c_str(), dst.c_str());
+#endif
+}
+
 void ensure_parent_dirs(const std::string& file_path) {
     size_t pos = 0;
-    while ((pos = file_path.find('/', pos + 1)) != std::string::npos) {
+    while ((pos = file_path.find_first_of("/\\", pos + 1)) != std::string::npos) {
         std::string dir = file_path.substr(0, pos);
-        if (!dir.empty()) mkdir(dir.c_str(), 0755);
+        if (!dir.empty() && !(dir.size() == 2 && dir[1] == ':')) mkdir(dir.c_str(), 0755);
     }
 }
 
@@ -108,10 +121,14 @@ std::string utc_day_string(int64_t unix_sec) {
 std::string generate_installation_id() {
     uint8_t raw[24]{};
     bool ok = false;
+#ifdef _WIN32
+    ok = (BCryptGenRandom(nullptr, raw, (ULONG)sizeof(raw), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+#else
     if (FILE* f = fopen("/dev/urandom", "rb")) {
         ok = (fread(raw, 1, sizeof(raw), f) == sizeof(raw));
         fclose(f);
     }
+#endif
     if (!ok) {
         uint64_t seed = (uint64_t)time(nullptr) ^ ((uint64_t)getpid() << 32);
         for (size_t i = 0; i < sizeof(raw); ++i) {
@@ -145,7 +162,7 @@ std::string reset_installation_id(const std::string& path) {
         fprintf(f, "%s\n", id.c_str());
         fclose(f);
         chmod(tmp.c_str(), 0600);
-        rename(tmp.c_str(), path.c_str());
+        atomic_replace_file(tmp, path);
     }
     return id;
 }
@@ -349,7 +366,7 @@ void StatsReporter::save_spool_locked() const {
     if (FILE* f = fopen(tmp.c_str(), "wb")) {
         fwrite(out.data(), 1, out.size(), f);
         fclose(f);
-        rename(tmp.c_str(), spool_path_.c_str());
+        atomic_replace_file(tmp, spool_path_);
     }
 }
 
@@ -402,6 +419,28 @@ std::string StatsReporter::build_payload_json(const std::string& day) const {
 
 bool StatsReporter::post_day_payload(const std::string& payload_json) const {
     if (offline_ || endpoint_.empty()) return false;
+#ifdef _WIN32
+    const char* tmp_dir = std::getenv("TEMP");
+    if (!tmp_dir || !*tmp_dir) tmp_dir = ".";
+    std::string tmp_path = std::string(tmp_dir) + "\\nc_stat_" + std::to_string(getpid()) + "_" +
+                           std::to_string((long long)time(nullptr)) + ".json";
+    FILE* f = fopen(tmp_path.c_str(), "wb");
+    if (!f) return false;
+    size_t wr = fwrite(payload_json.data(), 1, payload_json.size(), f);
+    fclose(f);
+    if (wr != payload_json.size()) {
+        unlink(tmp_path.c_str());
+        return false;
+    }
+    int rc = -1;
+    std::string url = endpoint_ + "/v1/nimblechonk/events";
+    std::string code = trim_ws(run_capture(
+        "curl -sS --max-time 5 -o NUL -w \"%{http_code}\" "
+        "-X POST -H \"Content-Type: application/json\" "
+        "--data-binary \"@" + tmp_path + "\" \"" + url + "\" 2>NUL", &rc));
+    unlink(tmp_path.c_str());
+    return rc == 0 && (code == "200" || code == "201" || code == "202" || code == "204");
+#else
     // Write payload to temporary file to avoid shell escaping hazards
     char tmpl[] = "/tmp/nc_stat_XXXXXX";
     int fd = mkstemp(tmpl);
@@ -421,6 +460,7 @@ bool StatsReporter::post_day_payload(const std::string& payload_json) const {
         "--data-binary '@" + std::string(tmpl) + "' '" + url + "' 2>/dev/null", &rc));
     unlink(tmpl);
     return rc == 0 && (code == "200" || code == "201" || code == "202" || code == "204");
+#endif
 }
 
 int StatsReporter::flush_pending(bool include_today) {

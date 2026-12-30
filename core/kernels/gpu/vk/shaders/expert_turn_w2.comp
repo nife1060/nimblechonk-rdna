@@ -1,0 +1,77 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Transpose MXFP4 W2 between canonical row-major and column-major layouts:
+//   mode 0 (row -> col):
+//     src: codes [latent][hidden/2], scales [latent][hidden/32]
+//     dst: codes [hidden][latent/2], scales [hidden/32][latent]
+//   mode 1 (col -> row): inverse
+// Grid: (ceil(hidden / 16), ceil(latent / 16), 1), Local: 256 (16x16).
+// Each thread handles 2 rows (even+odd) x 1 col (mode 0) or 1 row x 2 cols (mode 1) for byte-level stores!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t src_w2;   // base of W2 codes
+    uint64_t dst_w2;   // base of destination W2 codes (separate scratch buffer!)
+    uint latent;
+    uint hidden;
+    uint mode;         // 0 = row->col, 1 = col->row
+    uint pad;
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lx = tid & 15u;
+    uint ly = tid >> 4u;
+
+    uint nb2 = pc.hidden >> 5u;
+    uint half_h = pc.hidden >> 1u;
+    uint half_l = pc.latent >> 1u;
+    uint64_t w2s_off = uint64_t(pc.latent) * uint64_t(half_h); // == hidden * (latent/2)
+
+    U8RO  sc_in  = U8RO(pc.src_w2 + w2s_off);
+    U8Buf sc_out = U8Buf(pc.dst_w2 + w2s_off);
+    U8RO  c_in   = U8RO(pc.src_w2);
+    U8Buf c_out  = U8Buf(pc.dst_w2);
+
+    if (pc.mode == 0u) {
+        // Output byte at col j = gx*16 + lx, row-pair rp = gy*16 + ly (rows 2*rp and 2*rp+1)
+        uint j = gl_WorkGroupID.x * 16u + lx;
+        uint rp = gl_WorkGroupID.y * 16u + ly;
+        uint r0 = rp * 2u;
+        if (j < pc.hidden && r0 < pc.latent) {
+            uint b0 = uint(c_in.data[r0 * half_h + (j >> 1u)]);
+            uint b1 = uint(c_in.data[(r0 + 1u) * half_h + (j >> 1u)]);
+            uint n0 = ((j & 1u) == 0u) ? (b0 & 0xFu) : ((b0 >> 4u) & 0xFu);
+            uint n1 = ((j & 1u) == 0u) ? (b1 & 0xFu) : ((b1 >> 4u) & 0xFu);
+            c_out.data[j * half_l + rp] = uint8_t(n0 | (n1 << 4u));
+
+            if ((j & 31u) == 0u) {
+                uint blk = j >> 5u;
+                sc_out.data[blk * pc.latent + r0]      = sc_in.data[r0 * nb2 + blk];
+                sc_out.data[blk * pc.latent + r0 + 1u] = sc_in.data[(r0 + 1u) * nb2 + blk];
+            }
+        }
+        return;
+    }
+
+    // mode 1: col -> row
+    // Output byte at row r = gy*16 + ly, col-pair jp = gx*16 + lx (cols 2*jp and 2*jp+1)
+    uint jp = gl_WorkGroupID.x * 16u + lx;
+    uint r  = gl_WorkGroupID.y * 16u + ly;
+    uint j0 = jp * 2u;
+    if (j0 < pc.hidden && r < pc.latent) {
+        uint b0 = uint(c_in.data[j0 * half_l + (r >> 1u)]);
+        uint b1 = uint(c_in.data[(j0 + 1u) * half_l + (r >> 1u)]);
+        uint n0 = ((r & 1u) == 0u) ? (b0 & 0xFu) : ((b0 >> 4u) & 0xFu);
+        uint n1 = ((r & 1u) == 0u) ? (b1 & 0xFu) : ((b1 >> 4u) & 0xFu);
+        c_out.data[r * half_h + jp] = uint8_t(n0 | (n1 << 4u));
+
+        if ((j0 & 31u) == 0u) {
+            uint blk = j0 >> 5u;
+            sc_out.data[r * nb2 + blk] = sc_in.data[blk * pc.latent + r];
+        }
+    }
+}

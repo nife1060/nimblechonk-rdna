@@ -1,0 +1,138 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Tiled Batched DSA Indexer Scoring (attnb.h) for RDNA 3/4:
+//   Scores 32 query rows x 64 keys per workgroup!
+//   Reads IK[k0..k0+63][0..id) ONCE from VRAM into LDS, then computes exact
+//   score[q][k] = sum_{h=0}^{ih-1} ikw[q][h] * max(0, dot(iq[q][h], ik[k]))
+//   for all 32 queries in the tile -> 32x reduction in IK VRAM traffic during prefill!
+//
+//   Grid: (ceil(L_max / 64), ceil(nq / 32), 1), Local: 256 threads (4 Wave64s).
+//   Each thread handles 1 key (k_loc = tid & 63) for 8 query rows (q_loc = (tid >> 6)*8 + 0..7).
+//   Supports FP32 IK[max_ctx][id] and FP8 IK8[max_ctx][ik8_stride] (E4M3 + E8M0 per 128 dims).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t iq_addr;      // [nq][ih * id] F32
+    uint64_t ikw_addr;     // [nq][id + ih] F32 (weights at offset id)
+    uint64_t ik_addr;      // FP32: IK[max_ctx][id] | FP8: IK8[max_ctx][ik8_stride]
+    uint64_t scores_addr;  // [nq][scores_stride] F32
+    uint nq;
+    uint id;               // idx_dim (Nano: 128)
+    uint ih;               // idx_heads (Nano: 8)
+    uint pos0;             // position of query row 0 in this pass
+    uint scores_stride;    // >= pos0 + nq
+    uint ik8_stride;
+    uint fp8;
+    uint pad;
+} pc;
+
+// Tile IK in chunks of 32 dims so it fits any id (even id > 128) with tiny LDS (64 * 32 * 4 = 8 KiB)
+shared float s_ik[64 * 32];
+shared float s_e4m3[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    if (pc.fp8 != 0u) {
+        s_e4m3[tid] = decode_e4m3(tid);
+        barrier();
+    }
+
+    uint k0 = gl_WorkGroupID.x * 64u;
+    uint q0 = gl_WorkGroupID.y * 32u;
+    uint L_max = pc.pos0 + min(q0 + 32u, pc.nq);
+
+    uint k_loc = tid & 63u;          // 0..63
+    uint q_grp = (tid >> 6u) * 8u;   // 0, 8, 16, 24
+    uint k_glob = k0 + k_loc;
+    bool k_valid = (k_glob < L_max);
+
+    float tot[8];
+    for (uint i = 0u; i < 8u; ++i) tot[i] = 0.0;
+
+    uint id = pc.id;
+    uint ih = pc.ih;
+    uint ikw_stride = id + ih;
+    uint iq_row_stride = ih * id;
+    uint id4 = (id + 3u) & ~3u;
+
+    // Loop over dim chunks of 32 so LDS stays at 8 KiB; accumulate per-head dot in registers?
+    // Even cleaner: since Nano id=128 and ih=8, outer loop over head h=0..ih-1 would reload s_ik ih times
+    // UNLESS we keep dot[8][8] = 64 floats? 64 VGPRs is well within RDNA 3's 256 VGPR budget!
+    // Support ih <= 8 in one pass over s_ik, or loop over h blocks of 8!
+    for (uint h0 = 0u; h0 < ih; h0 += 8u) {
+        uint h_cnt = min(8u, ih - h0);
+        float dots[8][8]; // [qi][hi]
+        for (uint qi = 0u; qi < 8u; ++qi)
+            for (uint hi = 0u; hi < 8u; ++hi)
+                dots[qi][hi] = 0.0;
+
+        for (uint d0 = 0u; d0 < id; d0 += 32u) {
+            uint d_cnt = min(32u, id - d0);
+            // Cooperatively load s_ik[0..63][0..d_cnt-1] (256 threads load 64*32 = 2048 floats -> 8 floats/thread)
+            for (uint idx = tid; idx < 64u * 32u; idx += 256u) {
+                uint kl = idx >> 5u;
+                uint dl = idx & 31u;
+                uint kg = k0 + kl;
+                float v = 0.0;
+                if (kg < L_max && dl < d_cnt) {
+                    uint dg = d0 + dl;
+                    if (pc.fp8 == 0u) {
+                        v = F32RO(pc.ik_addr + uint64_t(kg) * uint64_t(id) * 4ul).data[dg];
+                    } else {
+                        U8RO ik8 = U8RO(pc.ik_addr + uint64_t(kg) * uint64_t(pc.ik8_stride));
+                        uint sb = uint(ik8.data[id4]);
+                        float sc = (sb != 0u) ? uintBitsToFloat(sb << 23u) : 0.0;
+                        v = s_e4m3[uint(ik8.data[dg])] * sc;
+                    }
+                }
+                s_ik[idx] = v;
+            }
+            barrier();
+
+            if (k_valid) {
+                for (uint qi = 0u; qi < 8u; ++qi) {
+                    uint qg = q0 + q_grp + qi;
+                    if (qg >= pc.nq) break;
+                    if (k_glob > pc.pos0 + qg) continue; // causal
+                    uint64_t iq_base = pc.iq_addr + uint64_t(qg) * uint64_t(iq_row_stride) * 4ul;
+                    for (uint hi = 0u; hi < h_cnt; ++hi) {
+                        F32RO iqb = F32RO(iq_base + uint64_t((h0 + hi) * id + d0) * 4ul);
+                        float acc = dots[qi][hi];
+                        for (uint dl = 0u; dl < d_cnt; ++dl) {
+                            acc = fma(iqb.data[dl], s_ik[k_loc * 32u + dl], acc);
+                        }
+                        dots[qi][hi] = acc;
+                    }
+                }
+            }
+            barrier();
+        }
+
+        if (k_valid) {
+            for (uint qi = 0u; qi < 8u; ++qi) {
+                uint qg = q0 + q_grp + qi;
+                if (qg >= pc.nq) break;
+                if (k_glob > pc.pos0 + qg) continue;
+                F32RO wb = F32RO(pc.ikw_addr + (uint64_t(qg) * uint64_t(ikw_stride) + uint64_t(id + h0)) * 4ul);
+                float t = tot[qi];
+                for (uint hi = 0u; hi < h_cnt; ++hi) {
+                    t = fma(wb.data[hi], max(dots[qi][hi], 0.0), t);
+                }
+                tot[qi] = t;
+            }
+        }
+    }
+
+    if (k_valid) {
+        for (uint qi = 0u; qi < 8u; ++qi) {
+            uint qg = q0 + q_grp + qi;
+            if (qg >= pc.nq) break;
+            if (k_glob <= pc.pos0 + qg) {
+                F32Buf(pc.scores_addr + uint64_t(qg) * uint64_t(pc.scores_stride) * 4ul).data[k_glob] = tot[qi];
+            }
+        }
+    }
+}

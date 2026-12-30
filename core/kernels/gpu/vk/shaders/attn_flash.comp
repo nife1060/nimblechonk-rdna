@@ -1,0 +1,300 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// High-bandwidth MQA-Fused & Split-K Softmax Attention (FP32 or FP8 K/V cache, dense or sparse via sel[]):
+//   mode 0 (attn_part): Grid = (nblk, heads, B), Local = 64 threads (1 Wave64 per head x split).
+//   mode 1 (attn_comb): Grid = (heads, B, 1), Local = 64 threads.
+//   mode 2 (attn_mqa16_part): Grid = (nblk, 1, B), Local = 64 threads (1 Wave64 processes 4 heads/pass or 16 heads
+//     sharing ONE global K/V load per token!). Wait: Local = 64 threads -> ALL 4 heads share K/V in VGPRs!
+//     Grid = (nblk, 4, B) where gy in 0..3 handles 4 heads [gy*4 .. gy*4+3]:
+//       - 4x less K/V global memory traffic than 1-head-per-WG!
+//       - Zero barriers inside the entire K/V loop!
+//       - 4x better occupancy on 60 CUs (nblk * 4 * B Wave64s)!
+//   mode 3 (attn_mqa16_direct): Same 4-head-per-Wave64 MQA fusion with nblk=1 direct write (ZERO part_addr/comb!).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t qkv_addr;   // [B][heads*hd + 2*hd] F32
+    uint64_t K_addr;     // FP32: K[max_ctx][hd] | FP8: KV8[max_ctx][kv8_stride]
+    uint64_t V_addr;     // FP32: V[max_ctx][hd] | FP8: unused
+    uint64_t sel_addr;   // [B][topk] I32 (only used when sparse && L > topk)
+    uint64_t part_addr;  // [B][heads][nblk][2 + hd] F32
+    uint64_t out_addr;   // [B][heads*hd] F32
+    uint heads;
+    uint hd;
+    uint pos0;
+    uint topk;
+    uint nblk;
+    uint J;              // tokens per split-K block
+    uint kv8_stride;
+    uint fp8;
+    uint mode;           // 0 = part, 1 = comb, 2 = 4-head MQA part (hd=256), 3 = 4-head MQA direct (hd=256)
+    uint pad;
+} pc;
+
+shared float s_e4m3[256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x; // 0..63
+    uint hd = pc.hd;
+    uint n_d = (hd + 63u) >> 6u;
+    uint p_stride = 2u + hd;
+
+    if (pc.mode == 1u) {
+        uint h = gl_WorkGroupID.x;
+        uint b = gl_WorkGroupID.y;
+        F32RO pb = F32RO(pc.part_addr + uint64_t(b * pc.heads + h) * uint64_t(pc.nblk) * uint64_t(p_stride) * 4ul);
+
+        float M = -3.402823466e+38;
+        for (uint c = 0u; c < pc.nblk; ++c) {
+            float mc = pb.data[c * p_stride + 0u];
+            if (mc > M) M = mc;
+        }
+        float S = 0.0;
+        if (hd == 256u) {
+            vec4 acc = vec4(0.0);
+            for (uint c = 0u; c < pc.nblk; ++c) {
+                float mc = pb.data[c * p_stride + 0u];
+                float sc = pb.data[c * p_stride + 1u];
+                if (sc > 0.0) {
+                    float w = exp(mc - M);
+                    S += w * sc;
+                    uint base = c * p_stride + 2u + lane;
+                    vec4 pv = vec4(pb.data[base], pb.data[base + 64u], pb.data[base + 128u], pb.data[base + 192u]);
+                    acc = fma(vec4(w), pv, acc);
+                }
+            }
+            float invS = (S > 0.0) ? (1.0 / S) : 0.0;
+            F32Buf ob = F32Buf(pc.out_addr + uint64_t(b * pc.heads + h) * 256ul * 4ul);
+            ob.data[lane +   0u] = acc.x * invS;
+            ob.data[lane +  64u] = acc.y * invS;
+            ob.data[lane + 128u] = acc.z * invS;
+            ob.data[lane + 192u] = acc.w * invS;
+            return;
+        }
+
+        float acc[8];
+        for (uint e = 0u; e < n_d; ++e) acc[e] = 0.0;
+        for (uint c = 0u; c < pc.nblk; ++c) {
+            float mc = pb.data[c * p_stride + 0u];
+            float sc = pb.data[c * p_stride + 1u];
+            if (sc > 0.0) {
+                float w = exp(mc - M);
+                S += w * sc;
+                for (uint e = 0u; e < n_d; ++e) {
+                    uint d = lane + e * 64u;
+                    if (d < hd) acc[e] = fma(w, pb.data[c * p_stride + 2u + d], acc[e]);
+                }
+            }
+        }
+        float invS = (S > 0.0) ? (1.0 / S) : 0.0;
+        F32Buf ob = F32Buf(pc.out_addr + uint64_t(b * pc.heads + h) * uint64_t(hd) * 4ul);
+        for (uint e = 0u; e < n_d; ++e) {
+            uint d = lane + e * 64u;
+            if (d < hd) ob.data[d] = acc[e] * invS;
+        }
+        return;
+    }
+
+    if (pc.fp8 != 0u) {
+        s_e4m3[lane +   0u] = decode_e4m3(lane +   0u);
+        s_e4m3[lane +  64u] = decode_e4m3(lane +  64u);
+        s_e4m3[lane + 128u] = decode_e4m3(lane + 128u);
+        s_e4m3[lane + 192u] = decode_e4m3(lane + 192u);
+        subgroupMemoryBarrierShared();
+    }
+
+    uint c = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.z;
+    uint L = pc.pos0 + b + 1u;
+    bool is_sparse = (L > pc.topk);
+    uint L_eff = is_sparse ? pc.topk : L;
+    uint qstr = pc.heads * hd + 2u * hd;
+    U32RO sel = U32RO(pc.sel_addr + uint64_t(b) * uint64_t(pc.topk) * 4ul);
+
+    // =========================================================================
+    // MQA 4-HEAD-FUSED FAST PATH (mode 2 = split-K part, mode 3 = direct write)
+    // Requires hd == 256 && (heads % 4 == 0). Grid = (nblk, heads/4, B).
+    // Loads K/V ONCE per token and reuses it across 4 heads in VGPRs (4x less K/V traffic, 0 barriers!).
+    // =========================================================================
+    if (pc.mode >= 2u) {
+        uint h0 = gl_WorkGroupID.y * 4u;
+        uint j0 = (pc.mode == 3u) ? 0u : (c * pc.J);
+        uint j1 = (pc.mode == 3u) ? L_eff : min(j0 + pc.J, L_eff);
+
+        if (j0 >= j1) {
+            for (uint hh = 0u; hh < 4u; ++hh) {
+                uint h = h0 + hh;
+                if (pc.mode == 3u) {
+                    F32Buf ob = F32Buf(pc.out_addr + uint64_t(b * pc.heads + h) * 256ul * 4ul);
+                    ob.data[lane] = 0.0; ob.data[lane + 64u] = 0.0; ob.data[lane + 128u] = 0.0; ob.data[lane + 192u] = 0.0;
+                } else {
+                    F32Buf pout = F32Buf(pc.part_addr + (uint64_t(b * pc.heads + h) * uint64_t(pc.nblk) + uint64_t(c)) * uint64_t(p_stride) * 4ul);
+                    if (lane == 0u) { pout.data[0] = -3.402823466e+38; pout.data[1] = 0.0; }
+                    pout.data[2u + lane] = 0.0; pout.data[2u + lane + 64u] = 0.0; pout.data[2u + lane + 128u] = 0.0; pout.data[2u + lane + 192u] = 0.0;
+                }
+            }
+            return;
+        }
+
+        const float inv_sqrt_256 = 0.0625;
+        uint64_t qbase = pc.qkv_addr + (uint64_t(b) * uint64_t(qstr) + uint64_t(h0 * 256u)) * 4ul;
+        F32RO qb0 = F32RO(qbase +   0ul * 4ul);
+        F32RO qb1 = F32RO(qbase + 256ul * 4ul);
+        F32RO qb2 = F32RO(qbase + 512ul * 4ul);
+        F32RO qb3 = F32RO(qbase + 768ul * 4ul);
+
+        vec4 q0 = vec4(qb0.data[lane], qb0.data[lane + 64u], qb0.data[lane + 128u], qb0.data[lane + 192u]) * inv_sqrt_256;
+        vec4 q1 = vec4(qb1.data[lane], qb1.data[lane + 64u], qb1.data[lane + 128u], qb1.data[lane + 192u]) * inv_sqrt_256;
+        vec4 q2 = vec4(qb2.data[lane], qb2.data[lane + 64u], qb2.data[lane + 128u], qb2.data[lane + 192u]) * inv_sqrt_256;
+        vec4 q3 = vec4(qb3.data[lane], qb3.data[lane + 64u], qb3.data[lane + 128u], qb3.data[lane + 192u]) * inv_sqrt_256;
+
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+        float m0 = -3.402823466e+38, m1 = -3.402823466e+38, m2 = -3.402823466e+38, m3 = -3.402823466e+38;
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+
+        #define UPD_HEAD(Q, A, M, S, KV, VV) do { \
+            float lg = subgroupAdd(dot((Q), (KV))); \
+            float mn = max((M), lg); \
+            float al = ((S) > 0.0) ? exp((M) - mn) : 0.0; \
+            float wt = exp(lg - mn); \
+            (S) = (S) * al + wt; \
+            (A) = fma(vec4(wt), (VV), (A) * al); \
+            (M) = mn; \
+        } while (false)
+
+        if (pc.fp8 != 0u) {
+            for (uint idx = j0; idx < j1; ++idx) {
+                uint tok = is_sparse ? sel.data[idx] : idx;
+                U8RO kv8 = U8RO(pc.K_addr + uint64_t(tok) * uint64_t(pc.kv8_stride));
+                uint sk0 = uint(kv8.data[512u]), sk1 = uint(kv8.data[513u]);
+                uint sv0 = uint(kv8.data[514u]), sv1 = uint(kv8.data[515u]);
+                float fsk0 = (sk0 != 0u) ? uintBitsToFloat(sk0 << 23u) : 0.0;
+                float fsk1 = (sk1 != 0u) ? uintBitsToFloat(sk1 << 23u) : 0.0;
+                float fsv0 = (sv0 != 0u) ? uintBitsToFloat(sv0 << 23u) : 0.0;
+                float fsv1 = (sv1 != 0u) ? uintBitsToFloat(sv1 << 23u) : 0.0;
+
+                vec4 kv = vec4(s_e4m3[uint(kv8.data[lane])] * fsk0, s_e4m3[uint(kv8.data[lane + 64u])] * fsk0,
+                               s_e4m3[uint(kv8.data[lane + 128u])] * fsk1, s_e4m3[uint(kv8.data[lane + 192u])] * fsk1);
+                vec4 vv = vec4(s_e4m3[uint(kv8.data[256u + lane])] * fsv0, s_e4m3[uint(kv8.data[256u + lane + 64u])] * fsv0,
+                               s_e4m3[uint(kv8.data[256u + lane + 128u])] * fsv1, s_e4m3[uint(kv8.data[256u + lane + 192u])] * fsv1);
+
+                UPD_HEAD(q0, a0, m0, s0, kv, vv);
+                UPD_HEAD(q1, a1, m1, s1, kv, vv);
+                UPD_HEAD(q2, a2, m2, s2, kv, vv);
+                UPD_HEAD(q3, a3, m3, s3, kv, vv);
+            }
+        } else {
+            for (uint idx = j0; idx < j1; ++idx) {
+                uint tok = is_sparse ? sel.data[idx] : idx;
+                F32RO kb = F32RO(pc.K_addr + uint64_t(tok) * 256ul * 4ul);
+                F32RO vb = F32RO(pc.V_addr + uint64_t(tok) * 256ul * 4ul);
+                vec4 kv = vec4(kb.data[lane], kb.data[lane + 64u], kb.data[lane + 128u], kb.data[lane + 192u]);
+                vec4 vv = vec4(vb.data[lane], vb.data[lane + 64u], vb.data[lane + 128u], vb.data[lane + 192u]);
+
+                UPD_HEAD(q0, a0, m0, s0, kv, vv);
+                UPD_HEAD(q1, a1, m1, s1, kv, vv);
+                UPD_HEAD(q2, a2, m2, s2, kv, vv);
+                UPD_HEAD(q3, a3, m3, s3, kv, vv);
+            }
+        }
+
+        #define WRITE_HEAD(HH, A, M, S) do { \
+            uint h = h0 + (HH); \
+            if (pc.mode == 3u) { \
+                float invS = ((S) > 0.0) ? (1.0 / (S)) : 0.0; \
+                F32Buf ob = F32Buf(pc.out_addr + uint64_t(b * pc.heads + h) * 256ul * 4ul); \
+                ob.data[lane +   0u] = (A).x * invS; \
+                ob.data[lane +  64u] = (A).y * invS; \
+                ob.data[lane + 128u] = (A).z * invS; \
+                ob.data[lane + 192u] = (A).w * invS; \
+            } else { \
+                F32Buf pout = F32Buf(pc.part_addr + (uint64_t(b * pc.heads + h) * uint64_t(pc.nblk) + uint64_t(c)) * uint64_t(p_stride) * 4ul); \
+                if (lane == 0u) { pout.data[0] = (M); pout.data[1] = (S); } \
+                pout.data[2u + lane +   0u] = (A).x; \
+                pout.data[2u + lane +  64u] = (A).y; \
+                pout.data[2u + lane + 128u] = (A).z; \
+                pout.data[2u + lane + 192u] = (A).w; \
+            } \
+        } while (false)
+
+        WRITE_HEAD(0u, a0, m0, s0);
+        WRITE_HEAD(1u, a1, m1, s1);
+        WRITE_HEAD(2u, a2, m2, s2);
+        WRITE_HEAD(3u, a3, m3, s3);
+        return;
+    }
+
+    // =========================================================================
+    // GENERAL FALLBACK PATH: arbitrary hd <= 512, arbitrary heads (mode 0)
+    // =========================================================================
+    uint h = gl_WorkGroupID.y;
+    uint j0 = c * pc.J;
+    uint j1 = min(j0 + pc.J, L_eff);
+
+    F32Buf pout = F32Buf(pc.part_addr + (uint64_t(b * pc.heads + h) * uint64_t(pc.nblk) + uint64_t(c)) * uint64_t(p_stride) * 4ul);
+    if (j0 >= j1) {
+        if (lane == 0u) { pout.data[0] = -3.402823466e+38; pout.data[1] = 0.0; }
+        for (uint e = 0u; e < n_d; ++e) { uint d = lane + e * 64u; if (d < hd) pout.data[2u + d] = 0.0; }
+        return;
+    }
+
+    F32RO qb = F32RO(pc.qkv_addr + (uint64_t(b) * uint64_t(qstr) + uint64_t(h * hd)) * 4ul);
+    float inv_sqrt_hd = inversesqrt(float(hd));
+    float qv[8];
+    float acc[8];
+    for (uint e = 0u; e < n_d; ++e) {
+        uint d = lane + e * 64u;
+        qv[e] = (d < hd) ? (qb.data[d] * inv_sqrt_hd) : 0.0;
+        acc[e] = 0.0;
+    }
+
+    uint hd4 = (hd + 3u) & ~3u;
+    uint ng  = (hd + 127u) / 128u;
+    float m_max = -3.402823466e+38;
+    float s_sum = 0.0;
+
+    for (uint idx = j0; idx < j1; ++idx) {
+        uint tok = is_sparse ? sel.data[idx] : idx;
+        float dotv = 0.0;
+        float vv[8];
+        if (pc.fp8 == 0u) {
+            F32RO kb = F32RO(pc.K_addr + uint64_t(tok) * uint64_t(hd) * 4ul);
+            F32RO vb = F32RO(pc.V_addr + uint64_t(tok) * uint64_t(hd) * 4ul);
+            for (uint e = 0u; e < n_d; ++e) {
+                uint d = lane + e * 64u;
+                if (d < hd) {
+                    dotv = fma(qv[e], kb.data[d], dotv);
+                    vv[e] = vb.data[d];
+                }
+            }
+        } else {
+            U8RO kv8 = U8RO(pc.K_addr + uint64_t(tok) * uint64_t(pc.kv8_stride));
+            for (uint e = 0u; e < n_d; ++e) {
+                uint d = lane + e * 64u;
+                if (d < hd) {
+                    uint grp = d >> 7u;
+                    uint sk = uint(kv8.data[2u * hd4 + grp]);
+                    uint sv = uint(kv8.data[2u * hd4 + ng + grp]);
+                    float fsk = (sk != 0u) ? uintBitsToFloat(sk << 23u) : 0.0;
+                    float fsv = (sv != 0u) ? uintBitsToFloat(sv << 23u) : 0.0;
+                    dotv = fma(qv[e], s_e4m3[uint(kv8.data[d])] * fsk, dotv);
+                    vv[e] = s_e4m3[uint(kv8.data[hd4 + d])] * fsv;
+                }
+            }
+        }
+
+        float logit = subgroupAdd(dotv);
+        float m_new = max(m_max, logit);
+        float alpha = (s_sum > 0.0) ? exp(m_max - m_new) : 0.0;
+        float w = exp(logit - m_new);
+        s_sum = s_sum * alpha + w;
+        for (uint e = 0u; e < n_d; ++e) acc[e] = fma(w, vv[e], acc[e] * alpha);
+        m_max = m_new;
+    }
+
+    if (lane == 0u) { pout.data[0] = m_max; pout.data[1] = s_sum; }
+    for (uint e = 0u; e < n_d; ++e) { uint d = lane + e * 64u; if (d < hd) pout.data[2u + d] = acc[e]; }
+}

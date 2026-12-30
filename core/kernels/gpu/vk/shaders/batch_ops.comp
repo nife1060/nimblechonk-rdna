@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Batched element-wise & token-subset operations (gemm.h):
+//   mode 0 (axpy_batch):   y[i] = a[i] + b[i], for i < n_total (Grid: (ceil(n_total/256), 1, 1))
+//   mode 1 (gather_rows):  dst[i][c] = src[idx[i]][c], Grid: (k, 1, 1)
+//   mode 2 (scatter_rows): dst[idx[i]][c] = acc ? fma(wv, src[i][c], dst[idx[i]][c]) : wv * src[i][c], Grid: (k, 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;     // axpy: a | gather/scatter: src
+    uint64_t b_addr;     // axpy: b | gather/scatter: idx (u32[k])
+    uint64_t c_addr;     // scatter: wts (f32[k] or 0)
+    uint64_t y_addr;     // axpy: y | gather/scatter: dst
+    uint64_t n_total;    // axpy: total element count
+    uint ld_src;
+    uint ld_dst;
+    uint n;              // row width for gather/scatter
+    uint mode;           // 0=axpy, 1=gather, 2=scatter_set, 3=scatter_acc
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        uint64_t i = uint64_t(gl_WorkGroupID.x) * 256ul + uint64_t(tid);
+        if (i < pc.n_total) {
+            uint64_t off = i * 4ul;
+            float va = F32RO(pc.a_addr + off).data[0];
+            float vb = F32RO(pc.b_addr + off).data[0];
+            F32Buf(pc.y_addr + off).data[0] = va + vb;
+        }
+        return;
+    }
+
+    uint row = gl_WorkGroupID.x;
+    uint idx = U32RO(pc.b_addr).data[row];
+    if (pc.mode == 1u) {
+        F32RO  sb = F32RO(pc.a_addr + uint64_t(idx) * uint64_t(pc.ld_src) * 4ul);
+        F32Buf db = F32Buf(pc.y_addr + uint64_t(row) * uint64_t(pc.ld_dst) * 4ul);
+        for (uint c = tid; c < pc.n; c += 256u) {
+            db.data[c] = sb.data[c];
+        }
+        return;
+    }
+
+    // mode 2 (scatter set) or mode 3 (scatter accumulate)
+    float wv = (pc.c_addr != 0ul) ? F32RO(pc.c_addr).data[row] : 1.0;
+    F32RO  sb = F32RO(pc.a_addr + uint64_t(row) * uint64_t(pc.ld_src) * 4ul);
+    F32Buf db = F32Buf(pc.y_addr + uint64_t(idx) * uint64_t(pc.ld_dst) * 4ul);
+    if (pc.mode == 2u) {
+        for (uint c = tid; c < pc.n; c += 256u) {
+            db.data[c] = wv * sb.data[c];
+        }
+    } else {
+        for (uint c = tid; c < pc.n; c += 256u) {
+            db.data[c] = fma(wv, sb.data[c], db.data[c]);
+        }
+    }
+}

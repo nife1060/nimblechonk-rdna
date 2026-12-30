@@ -1,0 +1,223 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+
+// RDNA 3/4 Cooperative Matrix (16x16x16 FP16->FP32 WMMA) Dense GEMM (gemm.h):
+//   Y[m][n] = sum_{k=0}^{cols-1} X[m][k] * W[r0 + n][k]
+//   Optional GEMM_ACCUM (bit 0) and GEMM_ACT (bit 1, clamped_relu2).
+//   Supports weight formats:
+//     kind 0 = FP8   (E4M3 bytes + E8M0 per-32 scales)
+//     kind 1 = BF16  (u16 << 16)
+//     kind 2 = NVFP4 (E2M1 nibbles + E4M3 per-16 scales * w_scale; X already RHT-128 rotated)
+//     kind 3 = F32   (MatF32 decoded floats)
+//
+// Tile: BM = 64, BN = 64, BK = 32.
+// Workgroup: 128 threads = 4 Wave32 subgroups (2x2), each subgroup computes 32x32 (2x2 of 16x16).
+// Grid: (ceil(nr/64), ceil(M/64), 1), with required subgroup size = 32.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t s_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint M;
+    uint nr;
+    uint cols;
+    uint ldx;
+    uint ldy;
+    uint r0;
+    uint kind;     // 0=FP8, 1=BF16, 2=NVFP4, 3=F32
+    uint flags;    // bit 0: ACCUM, bit 1: ACT
+    float clamp_val;
+    float w_scale; // NVFP4 global scale
+    uint pad0;
+    uint pad1;
+} pc;
+
+const uint S_STRIDE = 40u; // 32 + 8 padding (80B) to eliminate LDS bank conflicts
+shared float16_t sA[64u * S_STRIDE];
+shared float16_t sB[64u * S_STRIDE];
+shared float sC[4u * 256u];
+shared float s_e4m3[256];
+shared f16vec2 s_e2m1x2[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint sg = tid >> 5u;               // 0..3
+    uint lane = tid & 31u;             // 0..31
+
+    if (pc.kind == 0u || pc.kind == 2u) {
+        s_e4m3[tid]        = decode_e4m3(tid);
+        s_e4m3[tid + 128u] = decode_e4m3(tid + 128u);
+        if (pc.kind == 2u) {
+            s_e2m1x2[tid]        = f16vec2(float16_t(E2M1_LUT[ tid         & 0xFu]), float16_t(E2M1_LUT[( tid         >> 4u) & 0xFu]));
+            s_e2m1x2[tid + 128u] = f16vec2(float16_t(E2M1_LUT[(tid + 128u) & 0xFu]), float16_t(E2M1_LUT[((tid + 128u) >> 4u) & 0xFu]));
+        }
+        barrier();
+    }
+
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint m0 = gl_WorkGroupID.y * 64u;
+    uint sg_m = (sg >> 1u) * 32u; // 0 or 32
+    uint sg_n = (sg & 1u) * 32u;  // 0 or 32
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint nb32 = pc.cols >> 5u;
+    uint nb16 = pc.cols >> 4u;
+
+    // Each thread loads 16 elements of sA (64*32 / 128 = 16) and 16 elements of sB per BK=32 tile.
+    // Map tid -> (row_pair, col_half): 64 rows x 2 threads/row = 128 threads!
+    // Each thread loads 16 consecutive k elements for 1 row of A and 1 row of B!
+    uint r_loc = tid >> 1u;          // 0..63
+    uint k_half = (tid & 1u) * 16u;  // 0 or 16
+
+    uint m_glob = m0 + r_loc;
+    bool m_ok = (m_glob < pc.M);
+    uint n_loc_glob = n0 + r_loc;
+    bool n_ok = (n_loc_glob < pc.nr);
+    uint w_row = pc.r0 + n_loc_glob;
+
+    uint64_t x_row_addr = pc.x_addr + uint64_t(m_glob) * uint64_t(pc.ldx) * 4ul;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 32u) {
+        uint k_base = k0 + k_half;
+
+        // Load X[m_glob, k_base .. k_base+15] -> sA[r_loc, k_half .. k_half+15] using 4x 128-bit Vec4RO
+        uint a_off = r_loc * S_STRIDE + k_half;
+        if (m_ok) {
+            Vec4RO xr = Vec4RO(x_row_addr + uint64_t(k_base) * 4ul);
+            vec4 x0 = xr.data[0], x1 = xr.data[1], x2 = xr.data[2], x3 = xr.data[3];
+            sA[a_off +  0u] = float16_t(x0.x); sA[a_off +  1u] = float16_t(x0.y); sA[a_off +  2u] = float16_t(x0.z); sA[a_off +  3u] = float16_t(x0.w);
+            sA[a_off +  4u] = float16_t(x1.x); sA[a_off +  5u] = float16_t(x1.y); sA[a_off +  6u] = float16_t(x1.z); sA[a_off +  7u] = float16_t(x1.w);
+            sA[a_off +  8u] = float16_t(x2.x); sA[a_off +  9u] = float16_t(x2.y); sA[a_off + 10u] = float16_t(x2.z); sA[a_off + 11u] = float16_t(x2.w);
+            sA[a_off + 12u] = float16_t(x3.x); sA[a_off + 13u] = float16_t(x3.y); sA[a_off + 14u] = float16_t(x3.z); sA[a_off + 15u] = float16_t(x3.w);
+        } else {
+            for (uint j = 0u; j < 16u; ++j) sA[a_off + j] = float16_t(0.0);
+        }
+
+        // Load W[w_row, k_base .. k_base+15] -> sB[r_loc, k_half .. k_half+15] using 128-bit/64-bit vector loads + ALU decode
+        uint b_off = r_loc * S_STRIDE + k_half;
+        if (n_ok) {
+            if (pc.kind == 0u) {
+                uint blk = k0 >> 5u;
+                uint sb = uint(U8RO(pc.s_addr + uint64_t(w_row) * uint64_t(nb32)).data[blk]);
+                float sc = e8m0_sc1(sb) * e8m0_sc2(sb);
+                uvec4 w16 = Uvec4RO(pc.w_addr + uint64_t(w_row) * uint64_t(pc.cols) + uint64_t(k_base)).data[0];
+                sB[b_off +  0u] = float16_t(s_e4m3[ w16.x         & 0xFFu] * sc);
+                sB[b_off +  1u] = float16_t(s_e4m3[(w16.x >>  8u) & 0xFFu] * sc);
+                sB[b_off +  2u] = float16_t(s_e4m3[(w16.x >> 16u) & 0xFFu] * sc);
+                sB[b_off +  3u] = float16_t(s_e4m3[(w16.x >> 24u) & 0xFFu] * sc);
+                sB[b_off +  4u] = float16_t(s_e4m3[ w16.y         & 0xFFu] * sc);
+                sB[b_off +  5u] = float16_t(s_e4m3[(w16.y >>  8u) & 0xFFu] * sc);
+                sB[b_off +  6u] = float16_t(s_e4m3[(w16.y >> 16u) & 0xFFu] * sc);
+                sB[b_off +  7u] = float16_t(s_e4m3[(w16.y >> 24u) & 0xFFu] * sc);
+                sB[b_off +  8u] = float16_t(s_e4m3[ w16.z         & 0xFFu] * sc);
+                sB[b_off +  9u] = float16_t(s_e4m3[(w16.z >>  8u) & 0xFFu] * sc);
+                sB[b_off + 10u] = float16_t(s_e4m3[(w16.z >> 16u) & 0xFFu] * sc);
+                sB[b_off + 11u] = float16_t(s_e4m3[(w16.z >> 24u) & 0xFFu] * sc);
+                sB[b_off + 12u] = float16_t(s_e4m3[ w16.w         & 0xFFu] * sc);
+                sB[b_off + 13u] = float16_t(s_e4m3[(w16.w >>  8u) & 0xFFu] * sc);
+                sB[b_off + 14u] = float16_t(s_e4m3[(w16.w >> 16u) & 0xFFu] * sc);
+                sB[b_off + 15u] = float16_t(s_e4m3[(w16.w >> 24u) & 0xFFu] * sc);
+            } else if (pc.kind == 1u) {
+                Uvec4RO wr = Uvec4RO(pc.w_addr + (uint64_t(w_row) * uint64_t(pc.cols) + uint64_t(k_base)) * 2ul);
+                uvec4 v0 = wr.data[0], v1 = wr.data[1];
+                sB[b_off +  0u] = float16_t(uintBitsToFloat((v0.x & 0xFFFFu) << 16u)); sB[b_off +  1u] = float16_t(uintBitsToFloat(v0.x & 0xFFFF0000u));
+                sB[b_off +  2u] = float16_t(uintBitsToFloat((v0.y & 0xFFFFu) << 16u)); sB[b_off +  3u] = float16_t(uintBitsToFloat(v0.y & 0xFFFF0000u));
+                sB[b_off +  4u] = float16_t(uintBitsToFloat((v0.z & 0xFFFFu) << 16u)); sB[b_off +  5u] = float16_t(uintBitsToFloat(v0.z & 0xFFFF0000u));
+                sB[b_off +  6u] = float16_t(uintBitsToFloat((v0.w & 0xFFFFu) << 16u)); sB[b_off +  7u] = float16_t(uintBitsToFloat(v0.w & 0xFFFF0000u));
+                sB[b_off +  8u] = float16_t(uintBitsToFloat((v1.x & 0xFFFFu) << 16u)); sB[b_off +  9u] = float16_t(uintBitsToFloat(v1.x & 0xFFFF0000u));
+                sB[b_off + 10u] = float16_t(uintBitsToFloat((v1.y & 0xFFFFu) << 16u)); sB[b_off + 11u] = float16_t(uintBitsToFloat(v1.y & 0xFFFF0000u));
+                sB[b_off + 12u] = float16_t(uintBitsToFloat((v1.z & 0xFFFFu) << 16u)); sB[b_off + 13u] = float16_t(uintBitsToFloat(v1.z & 0xFFFF0000u));
+                sB[b_off + 14u] = float16_t(uintBitsToFloat((v1.w & 0xFFFFu) << 16u)); sB[b_off + 15u] = float16_t(uintBitsToFloat(v1.w & 0xFFFF0000u));
+            } else if (pc.kind == 2u) {
+                uint blk16 = k_base >> 4u;
+                uint sb = uint(U8RO(pc.s_addr + uint64_t(w_row) * uint64_t(nb16)).data[blk16]);
+                float16_t hsc = float16_t(s_e4m3[sb] * pc.w_scale);
+                uvec2 w8 = Uvec2RO(pc.w_addr + uint64_t(w_row) * uint64_t(pc.cols >> 1u) + uint64_t(k_base >> 1u)).data[0];
+                f16vec2 p0 = s_e2m1x2[ w8.x         & 0xFFu] * hsc;
+                f16vec2 p1 = s_e2m1x2[(w8.x >>  8u) & 0xFFu] * hsc;
+                f16vec2 p2 = s_e2m1x2[(w8.x >> 16u) & 0xFFu] * hsc;
+                f16vec2 p3 = s_e2m1x2[(w8.x >> 24u) & 0xFFu] * hsc;
+                f16vec2 p4 = s_e2m1x2[ w8.y         & 0xFFu] * hsc;
+                f16vec2 p5 = s_e2m1x2[(w8.y >>  8u) & 0xFFu] * hsc;
+                f16vec2 p6 = s_e2m1x2[(w8.y >> 16u) & 0xFFu] * hsc;
+                f16vec2 p7 = s_e2m1x2[(w8.y >> 24u) & 0xFFu] * hsc;
+                sB[b_off +  0u] = p0.x; sB[b_off +  1u] = p0.y; sB[b_off +  2u] = p1.x; sB[b_off +  3u] = p1.y;
+                sB[b_off +  4u] = p2.x; sB[b_off +  5u] = p2.y; sB[b_off +  6u] = p3.x; sB[b_off +  7u] = p3.y;
+                sB[b_off +  8u] = p4.x; sB[b_off +  9u] = p4.y; sB[b_off + 10u] = p5.x; sB[b_off + 11u] = p5.y;
+                sB[b_off + 12u] = p6.x; sB[b_off + 13u] = p6.y; sB[b_off + 14u] = p7.x; sB[b_off + 15u] = p7.y;
+            } else {
+                Vec4RO wr = Vec4RO(pc.w_addr + (uint64_t(w_row) * uint64_t(pc.cols) + uint64_t(k_base)) * 4ul);
+                vec4 d0 = wr.data[0], d1 = wr.data[1], d2 = wr.data[2], d3 = wr.data[3];
+                sB[b_off +  0u] = float16_t(d0.x); sB[b_off +  1u] = float16_t(d0.y); sB[b_off +  2u] = float16_t(d0.z); sB[b_off +  3u] = float16_t(d0.w);
+                sB[b_off +  4u] = float16_t(d1.x); sB[b_off +  5u] = float16_t(d1.y); sB[b_off +  6u] = float16_t(d1.z); sB[b_off +  7u] = float16_t(d1.w);
+                sB[b_off +  8u] = float16_t(d2.x); sB[b_off +  9u] = float16_t(d2.y); sB[b_off + 10u] = float16_t(d2.z); sB[b_off + 11u] = float16_t(d2.w);
+                sB[b_off + 12u] = float16_t(d3.x); sB[b_off + 13u] = float16_t(d3.y); sB[b_off + 14u] = float16_t(d3.z); sB[b_off + 15u] = float16_t(d3.w);
+            }
+        } else {
+            for (uint j = 0u; j < 16u; ++j) sB[b_off + j] = float16_t(0.0);
+        }
+
+        barrier();
+
+        // Two 16x16x16 WMMA k-steps per BK=32 tile
+        for (uint ks = 0u; ks < 32u; ks += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+            coopMatLoad(a0, sA, (sg_m + 0u)  * S_STRIDE + ks, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, sA, (sg_m + 16u) * S_STRIDE + ks, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, sB, (sg_n + 0u)  * S_STRIDE + ks, S_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, sB, (sg_n + 16u) * S_STRIDE + ks, S_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+        }
+
+        barrier();
+    }
+
+    // Store each 16x16 quadrant through subgroup's sC[sg * 256] slice with bounds + ACCUM + ACT
+    bool do_accum = (pc.flags & 1u) != 0u;
+    bool do_act   = (pc.flags & 2u) != 0u;
+    uint c_base = sg * 256u;
+
+    for (uint qi = 0u; qi < 4u; ++qi) {
+        uint dm = (qi >> 1u) * 16u;
+        uint dn = (qi & 1u) * 16u;
+        if (qi == 0u)      coopMatStore(acc00, sC, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        else if (qi == 1u) coopMatStore(acc01, sC, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        else if (qi == 2u) coopMatStore(acc10, sC, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        else               coopMatStore(acc11, sC, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+
+        for (uint e = 0u; e < 8u; ++e) {
+            uint idx = lane + e * 32u;
+            uint lm = idx >> 4u;
+            uint ln = idx & 15u;
+            uint gm = m0 + sg_m + dm + lm;
+            uint gn = n0 + sg_n + dn + ln;
+            if (gm < pc.M && gn < pc.nr) {
+                float v = sC[c_base + idx];
+                F32Buf yr = F32Buf(pc.y_addr + uint64_t(gm) * uint64_t(pc.ldy) * 4ul);
+                if (do_accum) v += yr.data[gn];
+                if (do_act) v = clamped_relu2(v, pc.clamp_val);
+                yr.data[gn] = v;
+            }
+        }
+        subgroupMemoryBarrierShared();
+    }
+}

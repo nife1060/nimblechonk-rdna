@@ -1,0 +1,143 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Exact FP32 SIMT Tiled GEMM (for GEMM_MV / tiny-M / extreme-range fallback) + mat_decode_f32:
+//   mode 0 (GEMM): 32x32 output tile, BK = 16, 256 threads (16x16 threads, each computes 2x2 outputs).
+//     Grid: (ceil(nr/32), ceil(M/32), 1).
+//   mode 1 (DECODE_F32): decode W[rows][cols] (FP8 / BF16 / NVFP4) -> dst[rows][cols] F32.
+//     Grid: (ceil(cols/256), nr, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t s_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint M;
+    uint nr;
+    uint cols;
+    uint ldx;
+    uint ldy;
+    uint r0;
+    uint kind;     // 0=FP8, 1=BF16, 2=NVFP4, 3=F32
+    uint flags;    // bit 0: ACCUM, bit 1: ACT, bit 8: DECODE_F32
+    float clamp_val;
+    float w_scale;
+    uint pad0;
+    uint pad1;
+} pc;
+
+shared float sA[32 * 16];
+shared float sB[32 * 16];
+shared float s_e4m3[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.kind == 0u || pc.kind == 2u) {
+        s_e4m3[tid] = decode_e4m3(tid);
+        barrier();
+    }
+
+    uint nb32 = pc.cols >> 5u;
+    uint nb16 = pc.cols >> 4u;
+
+    if ((pc.flags & 256u) != 0u) {
+        // mode 1: mat_decode_f32
+        uint c = gl_WorkGroupID.x * 256u + tid;
+        uint r = gl_WorkGroupID.y;
+        if (r >= pc.nr || c >= pc.cols) return;
+        uint wr_idx = pc.r0 + r;
+        float v = 0.0;
+        if (pc.kind == 0u) {
+            uint b = uint(U8RO(pc.w_addr + uint64_t(wr_idx) * uint64_t(pc.cols)).data[c]);
+            uint sb = uint(U8RO(pc.s_addr + uint64_t(wr_idx) * uint64_t(nb32)).data[c >> 5u]);
+            v = (s_e4m3[b] * e8m0_sc1(sb)) * e8m0_sc2(sb);
+        } else if (pc.kind == 1u) {
+            uint h = uint(U16RO(pc.w_addr + uint64_t(wr_idx) * uint64_t(pc.cols) * 2ul).data[c]);
+            v = uintBitsToFloat(h << 16u);
+        } else if (pc.kind == 2u) {
+            uint byte_v = uint(U8RO(pc.w_addr + uint64_t(wr_idx) * uint64_t(pc.cols >> 1u)).data[c >> 1u]);
+            uint nib = ((c & 1u) == 0u) ? (byte_v & 0xFu) : (byte_v >> 4u);
+            uint sb = uint(U8RO(pc.s_addr + uint64_t(wr_idx) * uint64_t(nb16)).data[c >> 4u]);
+            v = E2M1_LUT[nib] * s_e4m3[sb] * pc.w_scale;
+        } else {
+            v = F32RO(pc.w_addr + uint64_t(wr_idx) * uint64_t(pc.cols) * 4ul).data[c];
+        }
+        F32Buf(pc.y_addr + uint64_t(r) * uint64_t(pc.cols) * 4ul).data[c] = v;
+        return;
+    }
+
+    // mode 0: exact sequential-k FP32 FMA tiled GEMM (32x32, BK=16)
+    uint n0 = gl_WorkGroupID.x * 32u;
+    uint m0 = gl_WorkGroupID.y * 32u;
+    uint ty = tid >> 4u;  // 0..15 (rows 2*ty, 2*ty+1)
+    uint tx = tid & 15u;  // 0..15 (cols 2*tx, 2*tx+1)
+
+    float a00 = 0.0, a01 = 0.0, a10 = 0.0, a11 = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 16u) {
+        // Each thread loads 2 elements of sA (32*16 = 512 / 256 = 2) and 2 elements of sB
+        for (uint p = 0u; p < 2u; ++p) {
+            uint r_loc = ty + p * 16u;
+            uint k_loc = tx;
+            uint gm = m0 + r_loc;
+            sA[r_loc * 16u + k_loc] = (gm < pc.M)
+                ? F32RO(pc.x_addr + uint64_t(gm) * uint64_t(pc.ldx) * 4ul).data[k0 + k_loc]
+                : 0.0;
+
+            uint gn = n0 + r_loc;
+            float wv = 0.0;
+            if (gn < pc.nr) {
+                uint wr_idx = pc.r0 + gn;
+                uint col = k0 + k_loc;
+                if (pc.kind == 0u) {
+                    uint b = uint(U8RO(pc.w_addr + uint64_t(wr_idx) * uint64_t(pc.cols)).data[col]);
+                    uint sb = uint(U8RO(pc.s_addr + uint64_t(wr_idx) * uint64_t(nb32)).data[col >> 5u]);
+                    wv = (s_e4m3[b] * e8m0_sc1(sb)) * e8m0_sc2(sb);
+                } else if (pc.kind == 1u) {
+                    uint h = uint(U16RO(pc.w_addr + uint64_t(wr_idx) * uint64_t(pc.cols) * 2ul).data[col]);
+                    wv = uintBitsToFloat(h << 16u);
+                } else if (pc.kind == 2u) {
+                    uint bv = uint(U8RO(pc.w_addr + uint64_t(wr_idx) * uint64_t(pc.cols >> 1u)).data[col >> 1u]);
+                    uint nib = ((col & 1u) == 0u) ? (bv & 0xFu) : (bv >> 4u);
+                    uint sb = uint(U8RO(pc.s_addr + uint64_t(wr_idx) * uint64_t(nb16)).data[col >> 4u]);
+                    wv = E2M1_LUT[nib] * s_e4m3[sb] * pc.w_scale;
+                } else {
+                    wv = F32RO(pc.w_addr + uint64_t(wr_idx) * uint64_t(pc.cols) * 4ul).data[col];
+                }
+            }
+            sB[r_loc * 16u + k_loc] = wv;
+        }
+        barrier();
+
+        for (uint k = 0u; k < 16u; ++k) {
+            float x0 = sA[(2u * ty) * 16u + k];
+            float x1 = sA[(2u * ty + 1u) * 16u + k];
+            float w0 = sB[(2u * tx) * 16u + k];
+            float w1 = sB[(2u * tx + 1u) * 16u + k];
+            a00 = fma(w0, x0, a00);
+            a01 = fma(w1, x0, a01);
+            a10 = fma(w0, x1, a10);
+            a11 = fma(w1, x1, a11);
+        }
+        barrier();
+    }
+
+    bool do_accum = (pc.flags & 1u) != 0u;
+    bool do_act   = (pc.flags & 2u) != 0u;
+    uint gm0 = m0 + 2u * ty, gm1 = gm0 + 1u;
+    uint gn0 = n0 + 2u * tx, gn1 = gn0 + 1u;
+
+    if (gm0 < pc.M) {
+        F32Buf y0 = F32Buf(pc.y_addr + uint64_t(gm0) * uint64_t(pc.ldy) * 4ul);
+        if (gn0 < pc.nr) { float v = do_accum ? (a00 + y0.data[gn0]) : a00; if (do_act) v = clamped_relu2(v, pc.clamp_val); y0.data[gn0] = v; }
+        if (gn1 < pc.nr) { float v = do_accum ? (a01 + y0.data[gn1]) : a01; if (do_act) v = clamped_relu2(v, pc.clamp_val); y0.data[gn1] = v; }
+    }
+    if (gm1 < pc.M) {
+        F32Buf y1 = F32Buf(pc.y_addr + uint64_t(gm1) * uint64_t(pc.ldy) * 4ul);
+        if (gn0 < pc.nr) { float v = do_accum ? (a10 + y1.data[gn0]) : a10; if (do_act) v = clamped_relu2(v, pc.clamp_val); y1.data[gn0] = v; }
+        if (gn1 < pc.nr) { float v = do_accum ? (a11 + y1.data[gn1]) : a11; if (do_act) v = clamped_relu2(v, pc.clamp_val); y1.data[gn1] = v; }
+    }
+}

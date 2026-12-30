@@ -1,0 +1,120 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// MTP 2.25-bit Draft Routed Experts (mtpx.h) for Vulkan 1.4 RDNA 3/4:
+//   Code: per 32 cols -> {u32 signs, u32 mags} (8 bytes) + u8 scale (1 byte at offset rows*(cols/32)*8).
+//   Weight value: sign ? -mag : +mag, where mag = (mbit ? 3.0 : 1.0) * uintBitsToFloat((q + SBASE) << 20),
+//   SBASE = (127 - 23) << 3 = 832.
+//
+//   phase 0 (mx_1): Grid = (ceil(H / 8), K, 1), Local = 64 threads (1 Wave64).
+//     Each workgroup computes 8 rows of W1 for pair p = gl_WorkGroupID.y:
+//     g[p][row] = clamped_relu2(dot(W1[row], r), clamp).
+//   phase 1 (mx_2): Grid = (ceil(L / 4), 1, 1), Local = 64 threads (1 Wave64).
+//     Each workgroup computes 4 output rows of z[row] = sum_{p < total} w[p] * dot(W2_p[row], g[p]).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t list_addr;
+    uint64_t r_addr;
+    uint64_t g_addr;
+    uint64_t z_addr;
+    uint L;
+    uint H;
+    uint maxp;
+    uint maxb;
+    uint phase;     // 0 = mx_1, 1 = mx_2
+    float clamp_val;
+} pc;
+
+const uint SBASE = 832u; // (127 - 23) << 3
+
+float q2_scale(uint q) {
+    return uintBitsToFloat((q + SBASE) << 20u);
+}
+
+float q2_dot32(uvec2 a, uint64_t x_blk_addr) {
+    F32RO xb = F32RO(x_blk_addr);
+    float acc = 0.0;
+    for (uint k = 0u; k < 32u; ++k) {
+        uint sb = (a.x >> k) & 1u;
+        uint mb = (a.y >> k) & 1u;
+        float w = (mb != 0u) ? 3.0 : 1.0;
+        if (sb != 0u) w = -w;
+        acc = fma(w, xb.data[k], acc);
+    }
+    return acc;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x; // 0..63
+    uint total = U32RO(pc.list_addr + uint64_t(pc.maxp) * 12ul + uint64_t(pc.maxb + 1u) * 4ul).data[0];
+
+    uint nbL = pc.L >> 5u;
+    uint nbH = pc.H >> 5u;
+    uint64_t w1_codes = uint64_t(pc.H) * uint64_t(nbL) * 8ul;
+    uint64_t w2_off   = uint64_t(pc.H) * uint64_t(nbL) * 9ul;
+    uint64_t w2_codes = uint64_t(pc.L) * uint64_t(nbH) * 8ul;
+
+    if (pc.phase == 0u) {
+        uint p = gl_WorkGroupID.y;
+        if (p >= total) return;
+        uint64_t rec = U64RO(pc.list_addr).data[p];
+        uint r0 = gl_WorkGroupID.x * 8u;
+
+        for (uint i = 0u; i < 8u; ++i) {
+            uint row = r0 + i;
+            if (row >= pc.H) break;
+            float acc = 0.0;
+            for (uint blk = lane; blk < nbL; blk += 64u) {
+                uint64_t bidx = uint64_t(row) * uint64_t(nbL) + uint64_t(blk);
+                uvec2 code = Uvec2RO(rec + bidx * 8ul).data[0];
+                uint sc = uint(U8RO(rec + w1_codes + bidx).data[0]);
+                acc += q2_dot32(code, pc.r_addr + uint64_t(blk * 32u) * 4ul) * q2_scale(sc);
+            }
+            float tot = subgroupAdd(acc);
+            if (lane == 0u) {
+                F32Buf(pc.g_addr + uint64_t(p) * uint64_t(pc.H) * 4ul).data[row] = clamped_relu2(tot, pc.clamp_val);
+            }
+        }
+        return;
+    }
+
+    // phase 1: mx_2
+    uint r0 = gl_WorkGroupID.x * 4u;
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (uint p = 0u; p < total; ++p) {
+        uint64_t w2 = U64RO(pc.list_addr).data[p] + w2_off;
+        float wp = F32RO(pc.list_addr + uint64_t(pc.maxp) * 8ul).data[p];
+        uint64_t gp = pc.g_addr + uint64_t(p) * uint64_t(pc.H) * 4ul;
+
+        for (uint blk = lane; blk < nbH; blk += 64u) {
+            uint64_t x_blk = gp + uint64_t(blk * 32u) * 4ul;
+            // Quick zero-block check (squared_relu sparsity!)
+            F32RO xb = F32RO(x_blk);
+            bool any_nz = false;
+            for (uint k = 0u; k < 32u; ++k) {
+                if (xb.data[k] != 0.0) { any_nz = true; break; }
+            }
+            if (!any_nz) continue;
+
+            for (uint i = 0u; i < 4u; ++i) {
+                uint row = r0 + i;
+                if (row >= pc.L) break;
+                uint64_t bidx = uint64_t(row) * uint64_t(nbH) + uint64_t(blk);
+                uvec2 code = Uvec2RO(w2 + bidx * 8ul).data[0];
+                uint sc = uint(U8RO(w2 + w2_codes + bidx).data[0]);
+                acc[i] = fma(wp, q2_dot32(code, x_blk) * q2_scale(sc), acc[i]);
+            }
+        }
+    }
+
+    for (uint i = 0u; i < 4u; ++i) {
+        uint row = r0 + i;
+        if (row >= pc.L) break;
+        float tot = subgroupAdd(acc[i]);
+        if (lane == 0u) F32Buf(pc.z_addr).data[row] = tot;
+    }
+}

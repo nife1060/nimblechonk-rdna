@@ -2,7 +2,9 @@
 //   1. GPU attn_compact_window (FP32 & FP8, non-overlapping & overlapping sink+tail)
 //   2. YAML config parsing & dumping for kv_window, kv_sink, vram_reserve_soft_mb, dense_fp8, mtp_spec
 //   3. Multi-branch Radix Trie structural tests via public snapshot/eviction/edge invariants
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -179,8 +181,15 @@ static void test_handling_and_radix_helpers() {
 
     // 4. Telemetry installation ID, overwrite reset, spool persistence, and semver comparison
     {
+#ifdef _WIN32
+        const char* td = std::getenv("TEMP");
+        std::string tmp_dir = (td && *td) ? std::string(td) : ".";
+        std::string tmp_id = tmp_dir + "\\nc_test_iid_" + std::to_string(getpid());
+        std::string tmp_spool = tmp_dir + "\\nc_test_spool_" + std::to_string(getpid()) + ".json";
+#else
         std::string tmp_id = "/tmp/nc_test_iid_" + std::to_string(getpid());
         std::string tmp_spool = "/tmp/nc_test_spool_" + std::to_string(getpid()) + ".json";
+#endif
         remove(tmp_id.c_str());
         remove(tmp_spool.c_str());
 

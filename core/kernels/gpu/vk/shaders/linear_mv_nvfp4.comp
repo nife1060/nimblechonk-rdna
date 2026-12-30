@@ -1,0 +1,138 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// High-bandwidth Wave64 f16vec2 LDS-LUT256 + uvec4 Coalesced NVFP4 (E2M1 + E4M3 per 16) GEMV (B = 1..8).
+// - Uses 16 lanes/row reading uvec4 (16 bytes = 32 E2M1 weights = 2 blocks of 16 -> 256B coalesced burst!).
+// - 1-instruction ds_read_b32 into 1 KiB f16vec2 s_e2m1x2[256] decodes 2 weights per LDS read!
+// - Streams 4 weights at a time with scalar bdot[SPEC_B] so B=2 stays ultra-low VGPR (max occupancy!).
+// Grid: (ceil(rows / 16), 1, 1), Local: 256 threads (Wave64, 16 rows/WG, 16 lanes/row).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_B = 1u;
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;     // [rows][cols/2] U8 E2M1 nibbles
+    uint64_t s_addr;     // [rows][cols/16] U8 E4M3 scales
+    uint64_t x_addr;     // [B][cols] F32 (already RHT-rotated)
+    uint64_t y_addr;     // [B][rows] F32
+    uint rows;
+    uint cols;
+    float global_scale;
+    uint pad;
+} pc;
+
+shared f16vec2 s_e2m1x2[256];
+shared float s_e4m3[256];
+
+vec4 lut4(uint w16) {
+    return vec4(vec2(s_e2m1x2[w16 & 0xFFu]), vec2(s_e2m1x2[(w16 >> 8u) & 0xFFu]));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    s_e2m1x2[tid] = f16vec2(float16_t(E2M1_LUT[tid & 0xFu]), float16_t(E2M1_LUT[(tid >> 4u) & 0xFu]));
+    s_e4m3[tid] = decode_e4m3(tid);
+    barrier();
+
+    uint row_in_wg = tid >> 4u; // 0..15
+    uint lane16 = tid & 15u;    // 0..15
+    uint row = gl_WorkGroupID.x * 16u + row_in_wg;
+    if (row >= pc.rows) return;
+
+    uint n_blocks32 = pc.cols >> 5u; // each uvec4 = 16 bytes = 32 weights = 2 blocks of 16
+    Uvec4RO w_buf = Uvec4RO(pc.w_addr + uint64_t(row) * uint64_t(pc.cols >> 1u));
+    U16RO   s_buf = U16RO(pc.s_addr + uint64_t(row) * uint64_t(pc.cols >> 4u));
+
+    float acc[SPEC_B];
+    for (uint b = 0u; b < SPEC_B; ++b) acc[b] = 0.0;
+
+    uint64_t x_row_stride = uint64_t(pc.cols) * 4ul;
+
+    for (uint blk32 = lane16; blk32 < n_blocks32; blk32 += 16u) {
+        uvec4 w16 = w_buf.data[blk32];
+        uint s2 = uint(s_buf.data[blk32]);
+        float sc0 = s_e4m3[s2 & 0xFFu];
+        float sc1 = s_e4m3[s2 >> 8u];
+
+        uint64_t x_off0 = uint64_t(blk32) * 128ul;
+
+        // Block 0 (first 16 weights: w16.x, w16.y)
+        float bdot0[SPEC_B];
+        for (uint b = 0u; b < SPEC_B; ++b) bdot0[b] = 0.0;
+        {
+            vec4 d = lut4(w16.x);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off0).data[0];
+                bdot0[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot0[b]))));
+            }
+        }
+        {
+            vec4 d = lut4(w16.x >> 16u);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off0).data[1];
+                bdot0[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot0[b]))));
+            }
+        }
+        {
+            vec4 d = lut4(w16.y);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off0).data[2];
+                bdot0[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot0[b]))));
+            }
+        }
+        {
+            vec4 d = lut4(w16.y >> 16u);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off0).data[3];
+                bdot0[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot0[b]))));
+            }
+        }
+        for (uint b = 0u; b < SPEC_B; ++b) acc[b] = fma(bdot0[b], sc0, acc[b]);
+
+        // Block 1 (second 16 weights: w16.z, w16.w)
+        float bdot1[SPEC_B];
+        for (uint b = 0u; b < SPEC_B; ++b) bdot1[b] = 0.0;
+        {
+            vec4 d = lut4(w16.z);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off0).data[4];
+                bdot1[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot1[b]))));
+            }
+        }
+        {
+            vec4 d = lut4(w16.z >> 16u);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off0).data[5];
+                bdot1[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot1[b]))));
+            }
+        }
+        {
+            vec4 d = lut4(w16.w);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off0).data[6];
+                bdot1[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot1[b]))));
+            }
+        }
+        {
+            vec4 d = lut4(w16.w >> 16u);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off0).data[7];
+                bdot1[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot1[b]))));
+            }
+        }
+        for (uint b = 0u; b < SPEC_B; ++b) acc[b] = fma(bdot1[b], sc1, acc[b]);
+    }
+
+    F32Buf yb = F32Buf(pc.y_addr);
+    for (uint b = 0u; b < SPEC_B; ++b) {
+        float v = acc[b];
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        if (lane16 == 0u) {
+            yb.data[b * pc.rows + row] = v * pc.global_scale;
+        }
+    }
+}

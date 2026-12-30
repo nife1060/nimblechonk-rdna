@@ -1,0 +1,217 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Candidate selection & batched argmax for sampling (small.h logits_cand, logits_argmax_rows).
+//   mode 0: cmax       (grid = G = ceil(n/2048), writes pmax[G])
+//   mode 1: ccomp      (grid = G, computes M, R, writes cnt[G], stage[G*2048] uvec2, out[1]=M)
+//   mode 2: cgather    (grid = G, prefix sums cnt, writes out header + up to cap uvec2 pairs in ascending index)
+//   mode 3: argmax_s1  (grid = (G, B, 1), writes pval[B*G] and pid[B*G])
+//   mode 4: argmax_s2  (grid = (B, 1, 1), writes out_pairs[B] uvec2{id, floatBits})
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t buf1_addr;   // pmax or pval
+    uint64_t buf2_addr;   // cnt or pid
+    uint64_t stage_addr;  // stage uvec2
+    uint64_t out_addr;    // out buffer
+    uint n;
+    uint G;
+    uint cap;
+    uint mode;
+    float delta;
+    uint pad0;
+    uint pad1;
+} pc;
+
+shared float s_f[8];
+shared uint s_u[8];
+shared uint s_u2[8];
+shared float s_R;
+shared uint s_run;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+
+    if (pc.mode == 0u) {
+        // cmax
+        uint base = gl_WorkGroupID.x * 2048u;
+        float m = uintBitsToFloat(0xFF800000u); // -inf
+        F32RO x = F32RO(pc.x_addr);
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = base + k * 256u + tid;
+            if (i < pc.n) {
+                float v = x.data[i];
+                if (!isnan(v)) m = max(m, v);
+            }
+        }
+        float sgm = subgroupMax(m);
+        if (subgroupElect()) s_f[sg] = sgm;
+        barrier();
+        if (tid == 0u) {
+            float tot = s_f[0];
+            for (uint g = 1u; g < nsg; ++g) tot = max(tot, s_f[g]);
+            F32Buf(pc.buf1_addr).data[gl_WorkGroupID.x] = tot;
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // ccomp
+        float m = uintBitsToFloat(0xFF800000u);
+        F32RO pmax = F32RO(pc.buf1_addr);
+        for (uint j = tid; j < pc.G; j += 256u) {
+            float v = pmax.data[j];
+            if (!isnan(v)) m = max(m, v);
+        }
+        float sgm = subgroupMax(m);
+        if (subgroupElect()) s_f[sg] = sgm;
+        barrier();
+        if (tid == 0u) {
+            float M = s_f[0];
+            for (uint g = 1u; g < nsg; ++g) M = max(M, s_f[g]);
+            s_R = (M + pc.delta) - 1e-4 * (1.0 + abs(M) + abs(pc.delta));
+            s_run = 0u;
+            if (gl_WorkGroupID.x == 0u) U32Buf(pc.out_addr).data[1] = floatBitsToUint(M);
+        }
+        barrier();
+
+        float R = s_R;
+        uint base = gl_WorkGroupID.x * 2048u;
+        F32RO x = F32RO(pc.x_addr);
+        Uvec2RO unused_dummy;
+        U32Buf stage = U32Buf(pc.stage_addr);
+
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = base + k * 256u + tid;
+            float v = 0.0;
+            bool p = false;
+            if (i < pc.n) {
+                v = x.data[i];
+                p = (!isnan(v)) && (v >= R);
+            }
+            uvec4 b = subgroupBallot(p);
+            uint cnt = subgroupBallotBitCount(b);
+            uint excl = subgroupBallotExclusiveBitCount(b);
+            if (subgroupElect()) s_u[sg] = cnt;
+            barrier();
+            uint off = s_run;
+            for (uint g = 0u; g < sg; ++g) off += s_u[g];
+            if (p) {
+                uint pos = base + off + excl;
+                stage.data[pos * 2u + 0u] = i;
+                stage.data[pos * 2u + 1u] = floatBitsToUint(v);
+            }
+            barrier();
+            if (tid == 0u) {
+                uint tot = 0u;
+                for (uint g = 0u; g < nsg; ++g) tot += s_u[g];
+                s_run += tot;
+            }
+            barrier();
+        }
+        if (tid == 0u) U32Buf(pc.buf2_addr).data[gl_WorkGroupID.x] = s_run;
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // cgather
+        uint me = gl_WorkGroupID.x;
+        U32RO cnt = U32RO(pc.buf2_addr);
+        uint before = 0u, all = 0u;
+        for (uint j = tid; j < pc.G; j += 256u) {
+            uint c = cnt.data[j];
+            all += c;
+            if (j < me) before += c;
+        }
+        uint sgb = subgroupAdd(before);
+        uint sga = subgroupAdd(all);
+        if (subgroupElect()) { s_u[sg] = sgb; s_u2[sg] = sga; }
+        barrier();
+        uint off = 0u, tot = 0u;
+        for (uint g = 0u; g < nsg; ++g) { off += s_u[g]; tot += s_u2[g]; }
+        U32Buf outb = U32Buf(pc.out_addr);
+        if (me == 0u && tid == 0u) {
+            outb.data[0] = tot;
+            outb.data[2] = 0u;
+            outb.data[3] = 0u;
+        }
+        uint my = cnt.data[me];
+        U32RO stage = U32RO(pc.stage_addr);
+        for (uint j = tid; j < my; j += 256u) {
+            uint pos = off + j;
+            if (pos < pc.cap) {
+                outb.data[4u + pos * 2u + 0u] = stage.data[(me * 2048u + j) * 2u + 0u];
+                outb.data[4u + pos * 2u + 1u] = stage.data[(me * 2048u + j) * 2u + 1u];
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // argmax_s1: grid = (G, B, 1)
+        uint row = gl_WorkGroupID.y;
+        uint base = gl_WorkGroupID.x * 2048u;
+        F32RO xr = F32RO(pc.x_addr + uint64_t(row) * uint64_t(pc.n) * 4ul);
+        float bv = -3.402823466e+38;
+        uint bi = 0xFFFFFFFFu;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = base + k * 256u + tid;
+            if (i < pc.n) {
+                float v = xr.data[i];
+                if (!isnan(v) && (v > bv || (v == bv && i < bi))) { bv = v; bi = i; }
+            }
+        }
+        for (uint o = gl_SubgroupSize >> 1u; o > 0u; o >>= 1u) {
+            float ov = subgroupShuffleXor(bv, o);
+            uint oi = subgroupShuffleXor(bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (subgroupElect()) { s_f[sg] = bv; s_u[sg] = bi; }
+        barrier();
+        if (tid == 0u) {
+            float fv = s_f[0];
+            uint fi = s_u[0];
+            for (uint g = 1u; g < nsg; ++g) {
+                if (s_f[g] > fv || (s_f[g] == fv && s_u[g] < fi)) { fv = s_f[g]; fi = s_u[g]; }
+            }
+            uint idx = row * pc.G + gl_WorkGroupID.x;
+            F32Buf(pc.buf1_addr).data[idx] = fv;
+            U32Buf(pc.buf2_addr).data[idx] = fi;
+        }
+        return;
+    }
+
+    // mode 4: argmax_s2: grid = (B, 1, 1)
+    uint row = gl_WorkGroupID.x;
+    F32RO pv = F32RO(pc.buf1_addr + uint64_t(row) * uint64_t(pc.G) * 4ul);
+    U32RO pi = U32RO(pc.buf2_addr + uint64_t(row) * uint64_t(pc.G) * 4ul);
+    float bv = -3.402823466e+38;
+    uint bi = 0xFFFFFFFFu;
+    for (uint j = tid; j < pc.G; j += 256u) {
+        float v = pv.data[j];
+        uint id = pi.data[j];
+        if (id != 0xFFFFFFFFu && !isnan(v) && (v > bv || (v == bv && id < bi))) { bv = v; bi = id; }
+    }
+    for (uint o = gl_SubgroupSize >> 1u; o > 0u; o >>= 1u) {
+        float ov = subgroupShuffleXor(bv, o);
+        uint oi = subgroupShuffleXor(bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (subgroupElect()) { s_f[sg] = bv; s_u[sg] = bi; }
+    barrier();
+    if (tid == 0u) {
+        float fv = s_f[0];
+        uint fi = s_u[0];
+        for (uint g = 1u; g < nsg; ++g) {
+            if (s_f[g] > fv || (s_f[g] == fv && s_u[g] < fi)) { fv = s_f[g]; fi = s_u[g]; }
+        }
+        U32Buf outb = U32Buf(pc.out_addr);
+        outb.data[row * 2u + 0u] = fi;
+        outb.data[row * 2u + 1u] = floatBitsToUint(fv);
+    }
+}

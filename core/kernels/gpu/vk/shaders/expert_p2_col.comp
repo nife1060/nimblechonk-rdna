@@ -1,0 +1,132 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// High-throughput 4-Wave64 Split-K + 4-Way Unrolled Column-Sparse Native MXFP4 Phase 2 (slab_set_cols(true)):
+//   local_size_x = 256 (4 Wave64s per WG), all 4 Wave64s cooperate on 128 output rows (2 rows = 1 byte per lane64).
+//   Inside each 32-hidden block: issues up to 4 independent column global loads in flight simultaneously
+//   before LDS lookup + FMA, hiding GDDR6 load latency across 4x memory-level parallelism!
+// Grid: (ceil(latent / 128), n_pairs, 1), Local: 256 threads (4 Wave64s).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t pairs_addr;
+    uint64_t count_addr;
+    uint64_t g_addr;
+    uint64_t out_addr;
+    uint latent;
+    uint hidden;
+    uint n_pairs;
+    uint pad;
+} pc;
+
+shared vec2 s_e2m1x2[256];
+shared vec2 s_part[4][64];
+
+void process_half_mask(uint mask, uint c_base, float gv, uint lane_off, bool valid,
+                       U8RO w2c, U8RO w2s, uint half_lat, uint rp, uint r0, uint blk,
+                       inout float acc0, inout float acc1) {
+    if (mask == 0u) return;
+    float bs0 = 0.0, bs1 = 0.0;
+
+    // 4-way unrolled active column loads for GDDR6 MLP!
+    while (bitCount(mask) >= 4u) {
+        uint b0 = findLSB(mask); mask &= (mask - 1u);
+        uint b1 = findLSB(mask); mask &= (mask - 1u);
+        uint b2 = findLSB(mask); mask &= (mask - 1u);
+        uint b3 = findLSB(mask); mask &= (mask - 1u);
+
+        float g0 = subgroupBroadcast(gv, lane_off + b0);
+        float g1 = subgroupBroadcast(gv, lane_off + b1);
+        float g2 = subgroupBroadcast(gv, lane_off + b2);
+        float g3 = subgroupBroadcast(gv, lane_off + b3);
+
+        if (valid) {
+            uint k0 = uint(w2c.data[(c_base + b0) * half_lat + rp]);
+            uint k1 = uint(w2c.data[(c_base + b1) * half_lat + rp]);
+            uint k2 = uint(w2c.data[(c_base + b2) * half_lat + rp]);
+            uint k3 = uint(w2c.data[(c_base + b3) * half_lat + rp]);
+
+            vec2 w0 = s_e2m1x2[k0];
+            vec2 w1 = s_e2m1x2[k1];
+            vec2 w2 = s_e2m1x2[k2];
+            vec2 w3 = s_e2m1x2[k3];
+
+            bs0 = fma(w0.x, g0, bs0); bs1 = fma(w0.y, g0, bs1);
+            bs0 = fma(w1.x, g1, bs0); bs1 = fma(w1.y, g1, bs1);
+            bs0 = fma(w2.x, g2, bs0); bs1 = fma(w2.y, g2, bs1);
+            bs0 = fma(w3.x, g3, bs0); bs1 = fma(w3.y, g3, bs1);
+        }
+    }
+
+    while (mask != 0u) {
+        uint b0 = findLSB(mask);
+        mask &= (mask - 1u);
+        float g0 = subgroupBroadcast(gv, lane_off + b0);
+        if (valid) {
+            vec2 w0 = s_e2m1x2[uint(w2c.data[(c_base + b0) * half_lat + rp])];
+            bs0 = fma(w0.x, g0, bs0);
+            bs1 = fma(w0.y, g0, bs1);
+        }
+    }
+
+    if (valid) {
+        uint s0 = uint(w2s.data[blk * pc.latent + r0]);
+        uint s1 = uint(w2s.data[blk * pc.latent + r0 + 1u]);
+        acc0 += (bs0 * e8m0_sc1(s0)) * e8m0_sc2(s0);
+        acc1 += (bs1 * e8m0_sc1(s1)) * e8m0_sc2(s1);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = tid >> 6u;
+    uint lane = tid & 63u;
+    uint p = gl_WorkGroupID.y;
+    uint np = (pc.count_addr != 0ul) ? U32RO(pc.count_addr).data[0] : pc.n_pairs;
+    if (p >= np) return;
+
+    s_e2m1x2[tid] = vec2(E2M1_LUT[tid & 0xFu], E2M1_LUT[(tid >> 4u) & 0xFu]);
+    barrier();
+
+    uint rp = gl_WorkGroupID.x * 64u + lane;
+    uint r0 = rp * 2u;
+    bool valid = (r0 < pc.latent);
+
+    U64RO p64 = U64RO(pc.pairs_addr + uint64_t(p) * 32ul);
+    U32RO p32 = U32RO(pc.pairs_addr + uint64_t(p) * 32ul);
+    uint64_t rec_addr = p64.data[0];
+    uint out_row = p32.data[3];
+
+    uint64_t w2_off  = (uint64_t(pc.hidden) * uint64_t(pc.latent) * 17ul) >> 5u;
+    uint64_t w2s_off = w2_off + uint64_t(pc.hidden) * uint64_t(pc.latent >> 1u);
+    uint half_lat = pc.latent >> 1u;
+    uint n_blk64 = pc.hidden >> 6u;
+
+    U8RO  w2c = U8RO(rec_addr + w2_off);
+    U8RO  w2s = U8RO(rec_addr + w2s_off);
+    F32RO gp  = F32RO(pc.g_addr + uint64_t(p) * uint64_t(pc.hidden) * 4ul);
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint b64 = wave; b64 < n_blk64; b64 += 4u) {
+        uint c0 = b64 * 64u;
+        float gv = gp.data[c0 + lane];
+        uvec4 mask = subgroupBallot(gv != 0.0);
+
+        process_half_mask(mask.x, c0,       gv, 0u,  valid, w2c, w2s, half_lat, rp, r0, b64 * 2u,      acc0, acc1);
+        process_half_mask(mask.y, c0 + 32u, gv, 32u, valid, w2c, w2s, half_lat, rp, r0, b64 * 2u + 1u, acc0, acc1);
+    }
+
+    s_part[wave][lane] = vec2(acc0, acc1);
+    barrier();
+
+    if (wave == 0u && valid) {
+        vec2 tot = (s_part[0][lane] + s_part[1][lane]) + (s_part[2][lane] + s_part[3][lane]);
+        F32Buf out_row_buf = F32Buf(pc.out_addr + uint64_t(out_row) * uint64_t(pc.latent) * 4ul);
+        out_row_buf.data[r0]      = tot.x;
+        out_row_buf.data[r0 + 1u] = tot.y;
+    }
+}

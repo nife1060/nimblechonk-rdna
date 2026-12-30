@@ -1,0 +1,73 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// 100%-Coalesced Ultra-Low-VGPR Wave64 BF16 GEMV (B = 1..8) with optional fused clamped_relu2.
+// 32 lanes read 32 contiguous uvec4s (512 bytes = 256 BF16 weights, ZERO stride gaps!),
+// streaming 4 weights at a time so B=2 stays ultra-low VGPR with maximum Wave64 occupancy.
+// Grid: (ceil(rows / 8), 1, 1), Local: 256 threads (4 Wave64s, 8 rows/WG, 32 lanes/row).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_B = 1u;
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;     // [rows][cols] U16 BF16
+    uint64_t x_addr;     // [B][cols] F32
+    uint64_t y_addr;     // [B][rows] F32
+    uint rows;
+    uint cols;
+    uint fused_act;
+    float clamp_val;
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row_in_wg = tid >> 5u;
+    uint lane32 = tid & 31u;
+    uint row = gl_WorkGroupID.x * 8u + row_in_wg;
+    if (row >= pc.rows) return;
+
+    uint n_v8 = pc.cols >> 3u; // 8 BF16 weights = 16 bytes = 1 uvec4 per lane
+    Uvec4RO w_row = Uvec4RO(pc.w_addr + uint64_t(row) * uint64_t(pc.cols) * 2ul);
+
+    float acc[SPEC_B];
+    for (uint b = 0u; b < SPEC_B; ++b) acc[b] = 0.0;
+
+    uint64_t x_row_stride = uint64_t(pc.cols) * 4ul;
+
+    for (uint v = lane32; v < n_v8; v += 32u) {
+        uvec4 q = w_row.data[v];
+        uint64_t x_off = uint64_t(v) * 32ul; // 8 floats * 4 bytes
+
+        {
+            vec4 w0 = vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xFFFF0000u),
+                           uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xFFFF0000u));
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off).data[0];
+                acc[b] = fma(w0.w, xv.w, fma(w0.z, xv.z, fma(w0.y, xv.y, fma(w0.x, xv.x, acc[b]))));
+            }
+        }
+        {
+            vec4 w1 = vec4(uintBitsToFloat(q.z << 16u), uintBitsToFloat(q.z & 0xFFFF0000u),
+                           uintBitsToFloat(q.w << 16u), uintBitsToFloat(q.w & 0xFFFF0000u));
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off).data[1];
+                acc[b] = fma(w1.w, xv.w, fma(w1.z, xv.z, fma(w1.y, xv.y, fma(w1.x, xv.x, acc[b]))));
+            }
+        }
+    }
+
+    F32Buf yb = F32Buf(pc.y_addr);
+    for (uint b = 0u; b < SPEC_B; ++b) {
+        float v = acc[b];
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        if (lane32 == 0u) {
+            if (pc.fused_act != 0u) v = clamped_relu2(v, pc.clamp_val);
+            yb.data[b * pc.rows + row] = v;
+        }
+    }
+}

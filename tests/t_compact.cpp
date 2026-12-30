@@ -15,8 +15,13 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <malloc.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "common/cpudispatch.h"
 #include "expfile/expfile2.h"
@@ -40,9 +45,15 @@ static void check(bool ok, const std::string& name) {
 
 struct Buf {                                                 // 4 KiB aligned
     u8* p;
+#ifdef _WIN32
+    explicit Buf(size_t n) : p((u8*)_aligned_malloc((n + 4095) & ~(size_t)4095, 4096)) {}
+    Buf(Buf&& o) noexcept : p(o.p) { o.p = nullptr; }
+    ~Buf() { _aligned_free(p); }
+#else
     explicit Buf(size_t n) : p((u8*)aligned_alloc(4096, (n + 4095) & ~(size_t)4095)) {}
     Buf(Buf&& o) noexcept : p(o.p) { o.p = nullptr; }
     ~Buf() { free(p); }
+#endif
 };
 
 struct Kernel { const char* name; const ek::AltKernel* ak; };
@@ -191,13 +202,31 @@ static void test_quantisation(ek::Pool& pool) {
     check(ok, "input quantisation: vector = scalar");
 }
 
+static void set_env_var(const char* k, const char* v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+}
+
+static int online_cpus() {
+#ifdef _WIN32
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
+#else
+    return (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+}
+
 static void test_dispatch() {
     const char* old = getenv("NC_CPU_KERNEL");
     const std::string keep = old ? old : "";
-    auto name = [](const char* v) { setenv("NC_CPU_KERNEL", v, 1); cpu_refresh_dispatch(); return std::string(cpu_kernel_name()); };
+    auto name = [](const char* v) { set_env_var("NC_CPU_KERNEL", v); cpu_refresh_dispatch(); return std::string(cpu_kernel_name()); };
     const std::string vnni = cpu_has_avxvnni() ? "AVX-VNNI" : "AVX2", best = cpu_has_avx512() ? "AVX-512" : vnni;
     check(name("auto") == best && name("avx512") == best && name("avxvnni") == vnni && name("AVX2") == "AVX2", "NC_CPU_KERNEL selects the kernel");
-    if (old) setenv("NC_CPU_KERNEL", keep.c_str(), 1); else unsetenv("NC_CPU_KERNEL");
+    set_env_var("NC_CPU_KERNEL", old ? keep.c_str() : nullptr);
     cpu_refresh_dispatch();
 }
 
@@ -223,8 +252,8 @@ static int run_file(const std::string& path, int n) {
         const u64 g = h.n_records * (u64)i / (u64)n;
         std::string why;
         store.emplace_back(cx::MAX_BYTES);
-        if (fseeko(f, (off_t)(h.table_offset + g * h.entry_bytes), SEEK_SET) || fread(&e, sizeof e, 1, f) != 1 || e.length > cx::MAX_BYTES ||
-            fseeko(f, (off_t)e.offset, SEEK_SET) || fread(store.back().p, 1, e.length, f) != e.length || !cx::validate(store.back().p, e.length, &why)) {
+        if (_fseeki64(f, (int64_t)(h.table_offset + g * h.entry_bytes), SEEK_SET) || fread(&e, sizeof e, 1, f) != 1 || e.length > cx::MAX_BYTES ||
+            _fseeki64(f, (int64_t)e.offset, SEEK_SET) || fread(store.back().p, 1, e.length, f) != e.length || !cx::validate(store.back().p, e.length, &why)) {
             printf("record %llu: unreadable %s\n", (unsigned long long)g, why.c_str());
             return 1;
         }
@@ -250,7 +279,7 @@ static int run_file(const std::string& path, int n) {
     printf("\nmicroseconds per expert, 10 different experts per call out of %d (%.0f MB; cold when that exceeds the caches)\n", n, n * 3.1);
     printf("%8s %-22s %10s %10s\n", "threads", "kernel", "1 input", "2 inputs");
     for (int threads : {1, 4, 8, 12, 16, 19, 27}) {
-        if (threads > (int)sysconf(_SC_NPROCESSORS_ONLN)) break;
+        if (threads > online_cpus()) break;
         po.threads = threads;
         ek::Pool pool(po);
         auto row = [&](const char* name, const std::vector<const u8*>& rs, const u8* a, const ek::AltKernel* ak) {
@@ -279,7 +308,65 @@ static int run_file(const std::string& path, int n) {
 }
 
 int main(int argc, char** argv) {
-    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef _WIN32
+    bool is_child = false;
+    std::vector<char*> args;
+    for (int i = 0; i < argc; ++i) {
+        if (i > 0 && !strcmp(argv[i], "--exact-child")) is_child = true;
+        else args.push_back(argv[i]);
+    }
+    argc = (int)args.size();
+    argv = args.data();
+    g_exact = is_child;
+    set_env_var("NC_EXACT_W1", g_exact ? "1" : nullptr);
+
+    PROCESS_INFORMATION pi{};
+    bool spawned = false;
+    if (!g_exact) {
+        char exe[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        std::string cmd = std::string("\"") + exe + "\" --exact-child";
+        for (int i = 1; i < argc; ++i) cmd += std::string(" \"") + argv[i] + "\"";
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        std::vector<char> cmd_mut(cmd.begin(), cmd.end());
+        cmd_mut.push_back('\0');
+        if (!CreateProcessA(nullptr, cmd_mut.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            fprintf(stderr, "CreateProcessA failed (%lu)\n", (unsigned long)GetLastError());
+            return 1;
+        }
+        spawned = true;
+    }
+    auto wait_child = [&]() -> int {
+        if (!spawned) return 0;
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        spawned = false;
+        return code != 0 ? 1 : 0;
+    };
+
+    int rc = 0;
+    if (argc >= 3 && !strcmp(argv[1], "--file")) {
+        if (!g_exact) rc = wait_child() || rc;
+        rc = run_file(argv[2], argc > 3 ? std::max(10, atoi(argv[3])) : 16) || rc;
+    } else {
+        ek::Pool::Options po;
+        po.threads = 4;
+        ek::Pool pool(po);
+        if (!g_exact) test_dispatch();
+        test_quantisation(pool);
+        test_synthetic(pool);
+        rc = g_fail != 0;
+        if (!g_exact) rc = wait_child() || rc;
+    }
+    if (g_exact) { fflush(stdout); return rc ? 1 : 0; }
+    printf("%s\n", rc ? "FAILED" : "OK");
+    return rc ? 1 : 0;
+#else
     const pid_t child = fork();                              // before any thread exists
     if (child < 0) { perror("fork"); return 1; }
     if (!child) { g_exact = true; setenv("NC_EXACT_W1", "1", 1); } else unsetenv("NC_EXACT_W1");
@@ -301,4 +388,5 @@ int main(int argc, char** argv) {
     if (g_exact) { fflush(stdout); _exit(rc ? 1 : 0); }
     printf("%s\n", rc ? "FAILED" : "OK");
     return rc ? 1 : 0;
+#endif
 }

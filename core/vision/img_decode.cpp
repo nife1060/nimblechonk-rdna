@@ -7,9 +7,15 @@
 #include <cstdio>
 #include <cstring>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <objbase.h>
+#include <wincodec.h>
+#else
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/decode.h>
+#endif
 
 namespace nc::vision {
 
@@ -211,6 +217,104 @@ int jpeg_exif_orientation(const u8* d, size_t n) {
     return 1;
 }
 
+#ifdef _WIN32
+
+bool decode_wic(const u8* data, size_t len, bool is_jpeg, RgbImage& out, std::string* err) {
+    if (len > 0xFFFFFFFFull) {
+        if (err) *err = "encoded image exceeds 4 GB WIC stream limit";
+        return false;
+    }
+    const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool did_co = SUCCEEDED(hr_co);
+    IWICImagingFactory* factory = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    auto cleanup = [&]() {
+        if (conv) conv->Release();
+        if (frame) frame->Release();
+        if (decoder) decoder->Release();
+        if (stream) stream->Release();
+        if (factory) factory->Release();
+        if (did_co) CoUninitialize();
+    };
+
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    if (FAILED(hr) || !factory) {
+        cleanup();
+        if (err) *err = "Win32 WIC factory init failed";
+        return false;
+    }
+    hr = factory->CreateStream(&stream);
+    if (FAILED(hr) || !stream) {
+        cleanup();
+        if (err) *err = "Win32 WIC CreateStream failed";
+        return false;
+    }
+    hr = stream->InitializeFromMemory(const_cast<BYTE*>(data), (DWORD)len);
+    if (FAILED(hr)) {
+        cleanup();
+        if (err) *err = "Win32 WIC InitializeFromMemory failed";
+        return false;
+    }
+    hr = factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr) || !decoder) {
+        cleanup();
+        if (err) *err = "Win32 WIC could not decode image container";
+        return false;
+    }
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr) || !frame) {
+        cleanup();
+        if (err) *err = "Win32 WIC GetFrame(0) failed";
+        return false;
+    }
+    UINT w = 0, h = 0;
+    hr = frame->GetSize(&w, &h);
+    if (FAILED(hr) || !dims_safe((u64)w, (u64)h, err)) {
+        cleanup();
+        return false;
+    }
+    hr = factory->CreateFormatConverter(&conv);
+    if (FAILED(hr) || !conv) {
+        cleanup();
+        if (err) *err = "Win32 WIC CreateFormatConverter failed";
+        return false;
+    }
+    hr = conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
+                          nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) {
+        cleanup();
+        if (err) *err = "Win32 WIC RGBA format conversion failed";
+        return false;
+    }
+    const UINT stride = w * 4u;
+    std::vector<u8> rgba((size_t)stride * (size_t)h);
+    hr = conv->CopyPixels(nullptr, stride, (UINT)rgba.size(), rgba.data());
+    cleanup();
+    if (FAILED(hr)) {
+        if (err) *err = "Win32 WIC CopyPixels failed";
+        return false;
+    }
+    rgba_to_rgb_white(rgba.data(), (int)w, (int)h, out);
+    if (is_jpeg) turn_upright(out, jpeg_exif_orientation(data, len));
+    return true;
+}
+
+bool decode_png(const u8* data, size_t len, RgbImage& out, std::string* err) {
+    return decode_wic(data, len, false, out, err);
+}
+bool decode_jpeg(const u8* data, size_t len, RgbImage& out, std::string* err) {
+    return decode_wic(data, len, true, out, err);
+}
+bool decode_webp(const u8* data, size_t len, RgbImage& out, std::string* err) {
+    return decode_wic(data, len, false, out, err);
+}
+
+#else
+
 bool decode_png(const u8* data, size_t len, RgbImage& out, std::string* err) {
     struct MemReader { const u8* p; size_t len; size_t pos; };
     MemReader mr{data, len, 0};
@@ -325,6 +429,8 @@ bool decode_webp(const u8* data, size_t len, RgbImage& out, std::string* err) {
     rgba_to_rgb_white(rgba.data(), w, h, out);
     return true;
 }
+
+#endif // _WIN32
 
 bool decode_bmp(const u8* data, size_t len, RgbImage& out, std::string* err) {
     if (len < 54) { if (err) *err = "truncated BMP image"; return false; }

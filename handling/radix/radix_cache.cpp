@@ -3,7 +3,11 @@
 #include "radix/radix_cache.h"
 
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -35,8 +39,8 @@ bool mkdir_p(const std::string& dir) {
     std::string cur;
     for (size_t i = 0; i < dir.size(); ++i) {
         cur.push_back(dir[i]);
-        if (dir[i] == '/' || i + 1 == dir.size()) {
-            if (cur == "/") continue;
+        if (dir[i] == '/' || dir[i] == '\\' || i + 1 == dir.size()) {
+            if (cur == "/" || cur == "\\" || (cur.size() == 2 && cur[1] == ':') || (cur.size() == 3 && cur[1] == ':')) continue;
             struct stat st{};
             if (stat(cur.c_str(), &st) != 0) {
                 if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
@@ -623,7 +627,11 @@ void RadixCache::save_disk_index() const {
     ofs.flush();
     ofs.close();
     if (ofs) {
+#ifdef _WIN32
+        (void)MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
         (void)rename(tmp.c_str(), dst.c_str());
+#endif
     } else {
         (void)unlink(tmp.c_str());
     }
@@ -668,8 +676,13 @@ void RadixCache::save_disk_index() const {
         }
         cfs.flush();
         cfs.close();
-        if (cfs) (void)rename(ctmp.c_str(), cdst.c_str());
-        else (void)unlink(ctmp.c_str());
+        if (cfs) {
+#ifdef _WIN32
+            (void)MoveFileExA(ctmp.c_str(), cdst.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+            (void)rename(ctmp.c_str(), cdst.c_str());
+#endif
+        } else (void)unlink(ctmp.c_str());
     }
 }
 

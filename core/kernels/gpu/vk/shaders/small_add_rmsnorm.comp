@@ -1,0 +1,125 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Handles small element-wise + row-wise norms:
+//   mode 0: add_rmsnorm (z = a + b [either optional], optional store z, y = rmsnorm(z) * gain) — Grid (B, 1, 1)
+//   mode 1: axpy2 (y[i] = a[i] + b[i]) — Grid (ceil(n/256), 1, 1)
+//   mode 2: act (in-place v[i] = clamped_relu2(v[i], clamp_val)) — Grid (ceil(n/256), 1, 1)
+//   mode 3: layernorm (y[b][i] = (x[b][i] - mean) / sqrt(var + eps) * w[i] + bias[i]) — Grid (B, 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t gain_addr;
+    uint64_t z_addr;
+    uint64_t y_addr;
+    uint n;
+    uint mode;
+    float eps_or_clamp;
+    uint pad;
+} pc;
+
+shared float s_red[8];
+shared float s_mean;
+shared float s_inv;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n = pc.n;
+
+    if (pc.mode == 1u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < n) {
+            F32Buf(pc.y_addr).data[i] = F32RO(pc.a_addr).data[i] + F32RO(pc.b_addr).data[i];
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < n) {
+            F32Buf vb = F32Buf(pc.a_addr);
+            vb.data[i] = clamped_relu2(vb.data[i], pc.eps_or_clamp);
+        }
+        return;
+    }
+
+    uint b = gl_WorkGroupID.x;
+    uint64_t off = uint64_t(b) * uint64_t(n) * 4ul;
+
+    if (pc.mode == 3u) {
+        // True LayerNorm: y = (x - mean) * inv_std * w + bias (x == y in-place safe)
+        F32RO xb = F32RO(pc.a_addr + off);
+        float sum = 0.0;
+        for (uint c = tid; c < n; c += 256u) sum += xb.data[c];
+        float sgs = subgroupAdd(sum);
+        if (subgroupElect()) s_red[gl_SubgroupID] = sgs;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) tot += s_red[g];
+            s_mean = tot / float(n);
+        }
+        barrier();
+        float mean = s_mean;
+        float vs = 0.0;
+        for (uint c = tid; c < n; c += 256u) {
+            float d = xb.data[c] - mean;
+            vs = fma(d, d, vs);
+        }
+        float sgv = subgroupAdd(vs);
+        if (subgroupElect()) s_red[gl_SubgroupID] = sgv;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) tot += s_red[g];
+            s_inv = 1.0 / sqrt(tot / float(n) + pc.eps_or_clamp);
+        }
+        barrier();
+        float inv = s_inv;
+        F32RO wb = F32RO(pc.gain_addr);
+        F32RO bb = F32RO(pc.b_addr);
+        F32Buf yb = F32Buf(pc.y_addr + off);
+        for (uint c = tid; c < n; c += 256u) {
+            float v = (xb.data[c] - mean) * inv;
+            if (pc.gain_addr != 0ul) v *= wb.data[c];
+            if (pc.b_addr != 0ul) v += bb.data[c];
+            yb.data[c] = v;
+        }
+        return;
+    }
+
+    // mode 0: add_rmsnorm (supports a==0 or b==0, z_addr optional, gain_addr optional, y==a or y==b safe)
+    float ss = 0.0;
+    for (uint c = tid; c < n; c += 256u) {
+        float t;
+        if (pc.a_addr != 0ul && pc.b_addr != 0ul) t = F32RO(pc.a_addr + off).data[c] + F32RO(pc.b_addr + off).data[c];
+        else if (pc.a_addr != 0ul) t = F32RO(pc.a_addr + off).data[c];
+        else t = F32RO(pc.b_addr + off).data[c];
+        if (pc.z_addr != 0ul) F32Buf(pc.z_addr + off).data[c] = t;
+        ss = fma(t, t, ss);
+    }
+    float sg = subgroupAdd(ss);
+    if (subgroupElect()) s_red[gl_SubgroupID] = sg;
+    barrier();
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) tot += s_red[g];
+        s_inv = 1.0 / sqrt(tot / float(n) + pc.eps_or_clamp);
+    }
+    barrier();
+    float kk = s_inv;
+    F32Buf yb = F32Buf(pc.y_addr + off);
+    for (uint c = tid; c < n; c += 256u) {
+        float t;
+        if (pc.z_addr != 0ul) t = F32RO(pc.z_addr + off).data[c];
+        else if (pc.a_addr != 0ul && pc.b_addr != 0ul) t = F32RO(pc.a_addr + off).data[c] + F32RO(pc.b_addr + off).data[c];
+        else if (pc.a_addr != 0ul) t = F32RO(pc.a_addr + off).data[c];
+        else t = F32RO(pc.b_addr + off).data[c];
+        float g = (pc.gain_addr != 0ul) ? F32RO(pc.gain_addr).data[c] : 1.0;
+        yb.data[c] = t * kk * g;
+    }
+}

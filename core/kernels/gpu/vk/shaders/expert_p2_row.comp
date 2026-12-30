@@ -1,0 +1,112 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// High-bandwidth Zero-Block-Skipping Row-Major MXFP4 Routed Expert Phase 2:
+//   Uses f16vec2 1 KiB LDS LUT + Vec4RO g loads + skips any 32-element block where all
+//   squared_relu activations g[p][blk*32..+31] are zero BEFORE touching W2 GDDR6 memory!
+// Grid: (ceil(latent / 8), mode==0 ? n_pairs : B, 1), Local: 256 threads (8 rows/WG, 32 lanes/row).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t pairs_addr;
+    uint64_t count_addr;
+    uint64_t g_addr;
+    uint64_t out_addr;
+    uint latent;
+    uint hidden;
+    uint n_pairs;
+    uint mode;
+} pc;
+
+shared f16vec2 s_e2m1x2[256];
+
+float eval_pair_row(uint64_t rec_addr, uint p, uint row, uint lane32, uint nb2, uint64_t w2_off, uint64_t w2s_off) {
+    Uvec4RO w_row = Uvec4RO(rec_addr + w2_off + uint64_t(row) * uint64_t(pc.hidden >> 1u));
+    U8RO    s_row = U8RO(rec_addr + w2s_off + uint64_t(row) * uint64_t(nb2));
+    Vec4RO  gp    = Vec4RO(pc.g_addr + uint64_t(p) * uint64_t(pc.hidden) * 4ul);
+
+    float acc = 0.0;
+    for (uint blk = lane32; blk < nb2; blk += 32u) {
+        uint v4b = blk * 8u;
+        vec4 g0 = gp.data[v4b + 0u]; vec4 g1 = gp.data[v4b + 1u];
+        vec4 g2 = gp.data[v4b + 2u]; vec4 g3 = gp.data[v4b + 3u];
+        vec4 g4 = gp.data[v4b + 4u]; vec4 g5 = gp.data[v4b + 5u];
+        vec4 g6 = gp.data[v4b + 6u]; vec4 g7 = gp.data[v4b + 7u];
+
+        // Since clamped_relu2 outputs are >= 0.0, their sum is 0.0 iff every element is 0.0!
+        vec4 gs = ((g0 + g1) + (g2 + g3)) + ((g4 + g5) + (g6 + g7));
+        if ((gs.x + gs.y) + (gs.z + gs.w) == 0.0) continue;
+
+        uvec4 q = w_row.data[blk];
+        uint sb = uint(s_row.data[blk]);
+        float s1 = e8m0_sc1(sb);
+        float s2 = e8m0_sc2(sb);
+
+        vec4 p0 = vec4(0.0), p1 = vec4(0.0);
+        p0 = fma(vec4(vec2(s_e2m1x2[ q.x        & 0xFFu]), vec2(s_e2m1x2[(q.x >>  8u)& 0xFFu])), g0, p0);
+        p1 = fma(vec4(vec2(s_e2m1x2[(q.x >> 16u)& 0xFFu]), vec2(s_e2m1x2[(q.x >> 24u)& 0xFFu])), g1, p1);
+        p0 = fma(vec4(vec2(s_e2m1x2[ q.y        & 0xFFu]), vec2(s_e2m1x2[(q.y >>  8u)& 0xFFu])), g2, p0);
+        p1 = fma(vec4(vec2(s_e2m1x2[(q.y >> 16u)& 0xFFu]), vec2(s_e2m1x2[(q.y >> 24u)& 0xFFu])), g3, p1);
+        p0 = fma(vec4(vec2(s_e2m1x2[ q.z        & 0xFFu]), vec2(s_e2m1x2[(q.z >>  8u)& 0xFFu])), g4, p0);
+        p1 = fma(vec4(vec2(s_e2m1x2[(q.z >> 16u)& 0xFFu]), vec2(s_e2m1x2[(q.z >> 24u)& 0xFFu])), g5, p1);
+        p0 = fma(vec4(vec2(s_e2m1x2[ q.w        & 0xFFu]), vec2(s_e2m1x2[(q.w >>  8u)& 0xFFu])), g6, p0);
+        p1 = fma(vec4(vec2(s_e2m1x2[(q.w >> 16u)& 0xFFu]), vec2(s_e2m1x2[(q.w >> 24u)& 0xFFu])), g7, p1);
+
+        vec4 ps = p0 + p1;
+        float dot = (ps.x + ps.y) + (ps.z + ps.w);
+        acc += (dot * s1) * s2;
+    }
+
+    acc += subgroupShuffleXor(acc, 16u);
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+    return acc;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    s_e2m1x2[tid] = f16vec2(float16_t(E2M1_LUT[tid & 0xFu]), float16_t(E2M1_LUT[(tid >> 4u) & 0xFu]));
+    barrier();
+
+    uint row_in_wg = tid >> 5u;
+    uint lane32 = tid & 31u;
+    uint row = gl_WorkGroupID.x * 8u + row_in_wg;
+    if (row >= pc.latent) return;
+
+    uint np = (pc.count_addr != 0ul) ? U32RO(pc.count_addr).data[0] : pc.n_pairs;
+    uint nb2 = pc.hidden >> 5u;
+    uint64_t w2_off  = (uint64_t(pc.hidden) * uint64_t(pc.latent) * 17ul) >> 5u;
+    uint64_t w2s_off = w2_off + uint64_t(pc.latent) * uint64_t(pc.hidden >> 1u);
+
+    if (pc.mode == 0u) {
+        uint p = gl_WorkGroupID.y;
+        if (p >= np) return;
+        U64RO p64 = U64RO(pc.pairs_addr + uint64_t(p) * 32ul);
+        U32RO p32 = U32RO(pc.pairs_addr + uint64_t(p) * 32ul);
+        uint64_t rec_addr = p64.data[0];
+        uint out_row = p32.data[3];
+        float v = eval_pair_row(rec_addr, p, row, lane32, nb2, w2_off, w2s_off);
+        if (lane32 == 0u) {
+            F32Buf(pc.out_addr + uint64_t(out_row) * uint64_t(pc.latent) * 4ul).data[row] = v;
+        }
+        return;
+    }
+
+    uint b = gl_WorkGroupID.y;
+    float sum = 0.0;
+    for (uint p = 0u; p < np; ++p) {
+        U64RO p64 = U64RO(pc.pairs_addr + uint64_t(p) * 32ul);
+        U32RO p32 = U32RO(pc.pairs_addr + uint64_t(p) * 32ul);
+        if (p32.data[2] != b) continue;
+        float w = uintBitsToFloat(p32.data[4]);
+        float v = eval_pair_row(p64.data[0], p, row, lane32, nb2, w2_off, w2s_off);
+        sum = fma(w, v, sum);
+    }
+    if (lane32 == 0u) {
+        F32Buf(pc.out_addr + uint64_t(b) * uint64_t(pc.latent) * 4ul).data[row] = sum;
+    }
+}

@@ -121,9 +121,15 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.two_rows = mtp_on;
     mtp_spec.on = mtp_on;
     eo.ffn1 = cfg.core.ffn1;
-    eo.slab_cols = true;
     eo.mix11 = true;
+#ifdef _WIN32
+    eo.slab_cols = false;      // RDNA 3 zero-block-skipping row-major expert_p2_row (637 GB/s) beats col-W2 + turn_w2
+    eo.expert_tail = 0;        // Vulkan backend uses direct MT#7 coherent doorbell without side-stream early_queue
+    eo.bell_one_submit = true; // Merge experts_run_y + gated block into ONE vkQueueSubmit per MoE layer on WDDM
+#else
+    eo.slab_cols = true;
     eo.expert_tail = 7;
+#endif
     eo.graphs = cfg.core.graphs;
     eo.chain_gates = true;
     eo.late_lookahead = true;
@@ -165,7 +171,11 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
         dflash.reset(new DFlash2Gen());
     }
 
+#ifdef _WIN32
+    io.gemm_order = 0;         // RDNA 3 VK_KHR_cooperative_matrix 16x16x16 WMMA (28+ TFLOP/s vs 1 TFLOP/s SIMT)
+#else
     io.gemm_order = 1;
+#endif
     io.io_graded = true;
     // Keep 0.75 GiB OS margin during ingest (Engine::ingest self-grades reader buffers down to ~14 MiB and shrinks
     // segment size if needed, preventing catastrophic silent fallback to 20 tok/s token-by-token prefill!).

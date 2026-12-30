@@ -1,0 +1,131 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+
+// DFlash2 Engine Tap Helpers & Fast Top-K (dflash2_gpu.h):
+//   mode 0 (tap_copy):         dst[b][tap_idx][c] = src[b][c]. Grid: (B, 1, 1)
+//   mode 1 (tap_read_streams): read S[b][3][H] -> tap_buf[b][tap_idx][H] (stream_idx>=0 direct or mix + optional rmsnorm). Grid: (B, 1, 1)
+//   mode 2 (topk_rows):        exact top-K (K <= 64, descending, lower id on ties, NaN loses) over logits[n_pos, vocab]. Grid: (n_pos, 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t src_addr;
+    uint64_t dst_addr;     // mode 0/1: tap_buf | mode 2: out_ids [n_pos, topk]
+    uint64_t aux_addr;     // mode 1: gain_addr | mode 2: out_vals [n_pos, topk]
+    uint64_t run_if_addr;  // mode 1: optional run_if_d
+    uint p0;               // mode 0/1: H | mode 2: vocab
+    uint p1;               // mode 0/1: tap_idx | mode 2: topk (<= 64)
+    int  p2;               // mode 1: stream_idx (<0 => weighted mix)
+    uint flags;            // bits 0..1: mode (0,1,2), bit 2: do_norm
+    float r0;
+    float r1;
+    float r2;
+    float eps;
+} pc;
+
+shared float s_red[8];
+shared float s_val[256];
+shared uint  s_id[256];
+shared uint  s_picked_id[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint mode = pc.flags & 3u;
+
+    if (mode == 1u && pc.run_if_addr != 0ul) {
+        U32CohBuf rb = U32CohBuf(pc.run_if_addr);
+        uint ok = atomicLoad(rb.data[0], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+        if (ok != 1u) return;
+    }
+
+    uint b = gl_WorkGroupID.x;
+
+    if (mode == 0u) {
+        uint H = pc.p0;
+        F32RO  sb = F32RO(pc.src_addr + uint64_t(b) * uint64_t(H) * 4ul);
+        F32Buf db = F32Buf(pc.dst_addr + (uint64_t(b) * 5ul + uint64_t(pc.p1)) * uint64_t(H) * 4ul);
+        for (uint c = tid; c < H; c += 256u) db.data[c] = sb.data[c];
+        return;
+    }
+
+    if (mode == 1u) {
+        uint H = pc.p0;
+        F32RO  Sb = F32RO(pc.src_addr + uint64_t(b) * uint64_t(3u * H) * 4ul);
+        F32Buf db = F32Buf(pc.dst_addr + (uint64_t(b) * 5ul + uint64_t(pc.p1)) * uint64_t(H) * 4ul);
+        if (pc.p2 >= 0) {
+            uint si = uint(pc.p2);
+            for (uint c = tid; c < H; c += 256u) db.data[c] = Sb.data[si * H + c];
+            return;
+        }
+        bool do_norm = (pc.flags & 4u) != 0u;
+        float ss = 0.0;
+        for (uint c = tid; c < H; c += 256u) {
+            float m = fma(pc.r2, Sb.data[2u * H + c], fma(pc.r1, Sb.data[H + c], pc.r0 * Sb.data[c]));
+            if (!do_norm) db.data[c] = m;
+            else ss = fma(m, m, ss);
+        }
+        if (!do_norm) return;
+        float sv = subgroupAdd(ss);
+        if (subgroupElect()) s_red[gl_SubgroupID] = sv;
+        barrier();
+        float tot = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) tot += s_red[g];
+        float kk = inversesqrt(tot / float(H) + pc.eps);
+        for (uint c = tid; c < H; c += 256u) {
+            float m = fma(pc.r2, Sb.data[2u * H + c], fma(pc.r1, Sb.data[H + c], pc.r0 * Sb.data[c]));
+            float gv = (pc.aux_addr != 0ul) ? F32RO(pc.aux_addr).data[c] : 1.0;
+            db.data[c] = m * kk * gv;
+        }
+        return;
+    }
+
+    // mode 2: exact iterative top-K (K <= 64) over logits[b][0..vocab)
+    uint V = pc.p0;
+    uint K = min(pc.p1, 64u);
+    F32RO  lg = F32RO(pc.src_addr + uint64_t(b) * uint64_t(V) * 4ul);
+    U32Buf oi = U32Buf(pc.dst_addr + uint64_t(b) * uint64_t(K) * 4ul);
+    F32Buf ov = F32Buf(pc.aux_addr + uint64_t(b) * uint64_t(K) * 4ul);
+
+    for (uint k = 0u; k < K; ++k) {
+        float best_v = -3.402823466e+38;
+        uint  best_i = 0xFFFFFFFFu;
+        for (uint i = tid; i < V; i += 256u) {
+            bool skip = false;
+            for (uint prev = 0u; prev < k; ++prev) {
+                if (s_picked_id[prev] == i) { skip = true; break; }
+            }
+            if (skip) continue;
+            float v = lg.data[i];
+            if (isnan(v)) continue;
+            if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        s_val[tid] = best_v;
+        s_id[tid]  = best_i;
+        barrier();
+
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                float ov2 = s_val[tid + stride];
+                uint  oi2 = s_id[tid + stride];
+                if (oi2 != 0xFFFFFFFFu) {
+                    if (s_id[tid] == 0xFFFFFFFFu || ov2 > s_val[tid] || (ov2 == s_val[tid] && oi2 < s_id[tid])) {
+                        s_val[tid] = ov2;
+                        s_id[tid]  = oi2;
+                    }
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            s_picked_id[k] = s_id[0];
+            oi.data[k] = s_id[0];
+            ov.data[k] = s_val[0];
+        }
+        barrier();
+    }
+}

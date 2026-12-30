@@ -2,12 +2,39 @@
 // JSON stats endpoints (/api/stats, /api/metrics), cache controls, and static SvelteKit console serving.
 #include "api/http_server.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+static inline void nc_close_sock(int fd) { closesocket((SOCKET)fd); }
+static inline void nc_set_sock_timeout_ms(int fd, int opt, int ms) {
+    DWORD v = (DWORD)ms;
+    setsockopt((SOCKET)fd, SOL_SOCKET, opt, (const char*)&v, sizeof(v));
+}
+static inline void nc_set_sock_int(int fd, int level, int opt, int val) {
+    setsockopt((SOCKET)fd, level, opt, (const char*)&val, sizeof(val));
+}
+struct WsaScope {
+    WsaScope() { WSADATA wd{}; WSAStartup(MAKEWORD(2, 2), &wd); }
+    ~WsaScope() { WSACleanup(); }
+};
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <windows.h>
+static inline void nc_close_sock(int fd) { close(fd); }
+static inline void nc_set_sock_timeout_ms(int fd, int opt, int ms) {
+    struct timeval tv{ms / 1000, (ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof(tv));
+}
+static inline void nc_set_sock_int(int fd, int level, int opt, int val) {
+    setsockopt(fd, level, opt, &val, sizeof(val));
+}
+struct WsaScope {};
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -232,7 +259,15 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                    : (cpu_use_avxvnni() ? "avxvnni" : "avx2"));
         hw.vram_total_gb = tele.vram_total_gb;
         hw.vram_slab_gb = tele.vram_slab_gb;
+#ifdef _WIN32
+        MEMORYSTATUSEX msx{};
+        msx.dwLength = sizeof(msx);
+        if (GlobalMemoryStatusEx(&msx)) {
+            hw.ram_total_gb = (double)msx.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
+        }
+#else
         hw.ram_total_gb = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGESIZE) / (1024.0 * 1024.0 * 1024.0);
+#endif
         hw.ram_arena_gib = tele.ram_arena_gb;
         hw.cpu_cores = tele.phys_cores_total;
         hw.cpu_threads = tele.phys_cores_used;
@@ -241,10 +276,10 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
     }
     reporter.start_scheduler();
 
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    WsaScope wsa_guard;
+    int srv = (int)socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) die("socket() failed");
-    int one = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    nc_set_sock_int(srv, SOL_SOCKET, SO_REUSEADDR, 1);
     struct sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
@@ -285,12 +320,9 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
     std::atomic<u64> req_seq{1};
 
     auto handle_client = [&](int cfd) {
-        int nd = 1;
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
-        struct timeval rtv{30, 0};
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-        struct timeval stv{15, 0};
-        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+        nc_set_sock_int(cfd, IPPROTO_TCP, TCP_NODELAY, 1);
+        nc_set_sock_timeout_ms(cfd, SO_RCVTIMEO, 30000);
+        nc_set_sock_timeout_ms(cfd, SO_SNDTIMEO, 15000);
 
         HttpReq req;
         ReqReadStatus rstat = read_http_req(cfd, req);
@@ -302,26 +334,26 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 send_http_json(cfd, 400, "Bad Request",
                                "{\"error\":{\"message\":\"malformed HTTP request\",\"type\":\"invalid_request_error\"}}");
             }
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
 
         if (req.method == "OPTIONS") {
             send_http_json(cfd, 200, "OK", "{}");
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
 
         // Public health & panel telemetry JSON endpoints
         if (req.method == "GET" && (req.path == "/health" || req.path == "/api/status")) {
             send_http_json(cfd, 200, "OK", tele.to_health_json());
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
         if (req.method == "GET" && (req.path == "/api/metrics" || req.path == "/api/metrics.json" ||
                                     req.path == "/api/stats" || req.path == "/api/stats.json")) {
             send_http_json(cfd, 200, "OK", tele.to_metrics_json());
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
         if (req.method == "GET" && req.path == "/api/events") {
@@ -329,7 +361,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 sse_clients.fetch_sub(1);
                 send_http_json(cfd, 503, "Service Unavailable",
                                "{\"error\":{\"message\":\"too many concurrent telemetry event streams\"}}");
-                close(cfd);
+                nc_close_sock(cfd);
                 return;
             }
             std::thread([cfd, &tele, &stop_flag, &sse_clients]() {
@@ -337,7 +369,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 struct SseGuard {
                     int fd;
                     std::atomic<int>& cnt;
-                    ~SseGuard() { close(fd); cnt.fetch_sub(1); }
+                    ~SseGuard() { nc_close_sock(fd); cnt.fetch_sub(1); }
                 } guard{cfd, sse_clients};
                 const std::string hdr = "HTTP/1.1 200 OK\r\n"
                                         "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -372,7 +404,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
             if (!check_api_auth(req, api_key)) {
                 send_http_json(cfd, 401, "Unauthorized",
                                "{\"error\":{\"message\":\"invalid or missing API key\",\"type\":\"authentication_error\"}}");
-                close(cfd);
+                nc_close_sock(cfd);
                 return;
             }
         }
@@ -387,7 +419,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 body = "{\"ok\":true,\"live_tokens\":0,\"checkpoints\":0}";
             });
             send_http_json(cfd, 200, "OK", body.empty() ? "{\"ok\":false}" : body);
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
         if (req.method == "POST" && req.path == "/api/cache/spill") {
@@ -403,14 +435,14 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                        ",\"disk_used_mb\":" + std::to_string((int)std::lround(rt.radix.disk_used_mb())) + "}";
             });
             send_http_json(cfd, 200, "OK", body.empty() ? "{\"ok\":false}" : body);
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
 
         // Tokenizer & Models API
         if (req.method == "POST" && (req.path == "/v1/tokenize" || req.path == "/tokenize")) {
             handle_tokenize(cfd, req, rt, model_name, def_effort);
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
@@ -419,7 +451,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                                std::to_string(rt.eo.max_ctx) + ",\"vision\":" +
                                (rt.vision ? "true" : "false") + "}]}";
             send_http_json(cfd, 200, "OK", body);
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
         if (req.method == "GET" && req.path.rfind("/v1/models/", 0) == 0) {
@@ -433,14 +465,14 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 send_http_json(cfd, 404, "Not Found",
                                "{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}");
             }
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
 
         // Static SvelteKit console serving
         if (req.method == "GET" && req.path.rfind("/v1/", 0) != 0 && req.path.rfind("/api/", 0) != 0) {
             if (serve_static_ui(cfd, req.path, svelte_dir, web_dir)) {
-                close(cfd);
+                nc_close_sock(cfd);
                 return;
             }
         }
@@ -497,7 +529,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 if (!parse_err.empty()) {
                     reporter.record_error("parse_error");
                     send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(parse_err) + "\"}}");
-                    close(cfd);
+                    nc_close_sock(cfd);
                     return;
                 }
             }
@@ -727,7 +759,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                            res.n_gen, res.t_gen, gen_tps,
                            Runtime::tier_summary(res.t1, res.t2, res.n_gen).c_str());
             });
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
 
@@ -767,7 +799,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 if (!parse_err.empty()) {
                     reporter.record_error("parse_error");
                     send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(parse_err) + "\"}}");
-                    close(cfd);
+                    nc_close_sock(cfd);
                     return;
                 }
             }
@@ -879,12 +911,12 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                            res.n_gen, res.t_gen, gen_tps,
                            Runtime::tier_summary(res.t1, res.t2, res.n_gen).c_str());
             });
-            close(cfd);
+            nc_close_sock(cfd);
             return;
         }
 
         send_http_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"not found\"}}");
-        close(cfd);
+        nc_close_sock(cfd);
     };
 
     // Bounded 12-thread HTTP worker pool (unpinned off engine core C11 so /health, /api/stats, and UI never stall)
@@ -914,28 +946,27 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     } catch (const std::exception& ex) {
                         server_log("http worker caught exception: %s", ex.what());
                         reporter.record_error("runtime_error");
-                        close(cfd);
+                        nc_close_sock(cfd);
                     } catch (...) {
                         server_log("http worker caught unknown exception");
                         reporter.record_error("runtime_error");
-                        close(cfd);
+                        nc_close_sock(cfd);
                     }
                 }
             }
         });
     }
 
-    struct timeval tv{1, 0};
-    setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    nc_set_sock_timeout_ms(srv, SO_RCVTIMEO, 1000);
     std::thread accept_thr([&]() {
         nc_platform_unpin_thread();
         while (!stop_flag.load()) {
-            int cfd = accept(srv, nullptr, nullptr);
+            int cfd = (int)accept((SOCKET)srv, nullptr, nullptr);
             if (cfd < 0) continue;
             {
                 std::lock_guard<std::mutex> lk(sock_mu);
                 if (sock_stop || sock_q.size() >= 64) {
-                    close(cfd);
+                    nc_close_sock(cfd);
                     continue;
                 }
                 sock_q.push_back(cfd);
@@ -995,7 +1026,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
         std::lock_guard<std::mutex> lk(sock_mu);
         sock_stop = true;
         while (!sock_q.empty()) {
-            close(sock_q.front());
+            nc_close_sock(sock_q.front());
             sock_q.pop_front();
         }
     }
@@ -1015,7 +1046,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
     for (auto& w : http_workers) {
         if (w.joinable()) w.join();
     }
-    close(srv);
+    nc_close_sock(srv);
     reporter.stop();
     rt.save_usage();
     g_tele = nullptr;

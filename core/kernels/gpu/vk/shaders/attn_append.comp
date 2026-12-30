@@ -1,0 +1,171 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Append M rows of K, V, and LayerNorm'd IK into either FP32 or FP8 caches (attn.h).
+// Grid: (M, 1, 1), Local: 256 threads.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t qkv_addr;    // [M][heads*hd + 2*hd] F32
+    uint64_t ikw_addr;    // [M][id + ih] F32
+    uint64_t kn_w_addr;   // [id] F32
+    uint64_t kn_b_addr;   // [id] F32
+    uint64_t dst_K_addr;  // FP32: K[max_ctx][hd] | FP8: KV8[max_ctx][kv8_stride]
+    uint64_t dst_V_addr;  // FP32: V[max_ctx][hd] | FP8: unused
+    uint64_t dst_IK_addr; // FP32: IK[max_ctx][id]| FP8: IK8[max_ctx][ik8_stride]
+    uint heads;
+    uint hd;
+    uint id;
+    uint ih;
+    uint pos0;
+    uint kv8_stride;
+    uint ik8_stride;
+    uint fp8;             // 0 = FP32, 1 = FP8 E4M3 + power-of-two scale byte per 128 group
+    float idx_eps;
+} pc;
+
+shared float s_red[8];
+shared float s_tmp[1024]; // holds k_norm(ik) for FP8 quantize
+
+uint enc_e4m3(float y) {
+    float c = clamp(y, -448.0, 448.0);
+    uint u = floatBitsToUint(c);
+    uint ab = u & 0x7FFFFFFFu;
+    uint code;
+    if (ab < 0x3C800000u) {
+        code = uint(roundEven(uintBitsToFloat(ab) * 512.0));
+    } else {
+        uint t = ab >> 20u;
+        uint rem = ab & 0xFFFFFu;
+        code = t - 960u + ((rem > 0x80000u || (rem == 0x80000u && (t & 1u) != 0u)) ? 1u : 0u);
+    }
+    return code | ((u >> 24u) & 0x80u);
+}
+
+uint scale_byte_of(float amax) {
+    float s = amax / 448.0;
+    return ((floatBitsToUint(s) + 0x007FFFFFu) & 0x7F800000u) >> 23u;
+}
+
+float scale_inv_of(uint sb) {
+    return (sb != 0u) ? uintBitsToFloat((254u - sb) << 23u) : 0.0;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint pos = pc.pos0 + m;
+    uint hd = pc.hd, id = pc.id;
+    uint qstr = pc.heads * hd + 2u * hd;
+    uint ikstr = id + pc.ih;
+
+    F32RO k_in  = F32RO(pc.qkv_addr + (uint64_t(m) * uint64_t(qstr) + uint64_t(pc.heads * hd)) * 4ul);
+    F32RO v_in  = F32RO(pc.qkv_addr + (uint64_t(m) * uint64_t(qstr) + uint64_t(pc.heads * hd + hd)) * 4ul);
+    F32RO ik_in = F32RO(pc.ikw_addr + uint64_t(m) * uint64_t(ikstr) * 4ul);
+    F32RO kn_w  = F32RO(pc.kn_w_addr);
+    F32RO kn_b  = F32RO(pc.kn_b_addr);
+
+    // 1. Compute LayerNorm(ik_in[0..id)) into s_tmp[0..id)
+    float sum = 0.0;
+    for (uint i = tid; i < id; i += 256u) sum += ik_in.data[i];
+    float sgs = subgroupAdd(sum);
+    if (subgroupElect()) s_red[gl_SubgroupID] = sgs;
+    barrier();
+    if (tid == 0u) {
+        float t = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) t += s_red[g];
+        s_red[0] = t / float(id);
+    }
+    barrier();
+    float mean = s_red[0];
+
+    float vs = 0.0;
+    for (uint i = tid; i < id; i += 256u) { float d = ik_in.data[i] - mean; vs = fma(d, d, vs); }
+    float sgv = subgroupAdd(vs);
+    if (subgroupElect()) s_red[gl_SubgroupID] = sgv;
+    barrier();
+    if (tid == 0u) {
+        float t = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) t += s_red[g];
+        s_red[0] = inversesqrt(t / float(id) + pc.idx_eps);
+    }
+    barrier();
+    float inv_std = s_red[0];
+    for (uint i = tid; i < id; i += 256u) {
+        s_tmp[i] = (ik_in.data[i] - mean) * inv_std * kn_w.data[i] + kn_b.data[i];
+    }
+    barrier();
+
+    if (pc.fp8 == 0u) {
+        F32Buf K_dst  = F32Buf(pc.dst_K_addr  + uint64_t(pos) * uint64_t(hd) * 4ul);
+        F32Buf V_dst  = F32Buf(pc.dst_V_addr  + uint64_t(pos) * uint64_t(hd) * 4ul);
+        F32Buf IK_dst = F32Buf(pc.dst_IK_addr + uint64_t(pos) * uint64_t(id) * 4ul);
+        for (uint i = tid; i < hd; i += 256u) { K_dst.data[i] = k_in.data[i]; V_dst.data[i] = v_in.data[i]; }
+        for (uint i = tid; i < id; i += 256u) IK_dst.data[i] = s_tmp[i];
+        return;
+    }
+
+    // FP8 mode:
+    //   KV8 row: K codes [hd4] | V codes [hd4] | K scales [ng] | V scales [ng] | pad
+    //   IK8 row: IK codes [id4] | IK scale [1] | 3 pad
+    uint hd4 = (hd + 3u) & ~3u;
+    uint id4 = (id + 3u) & ~3u;
+    uint ng  = (hd + 127u) / 128u;
+    U8Buf kv_dst = U8Buf(pc.dst_K_addr  + uint64_t(pos) * uint64_t(pc.kv8_stride));
+    U8Buf ik_dst = U8Buf(pc.dst_IK_addr + uint64_t(pos) * uint64_t(pc.ik8_stride));
+
+    // Quantize K & V in groups of 128
+    for (uint grp = 0u; grp < ng; ++grp) {
+        uint c0 = grp * 128u;
+        uint glen = min(128u, hd - c0);
+        // K group
+        float mk = 0.0, mv = 0.0;
+        for (uint i = tid; i < glen; i += 256u) {
+            mk = max(mk, abs(k_in.data[c0 + i]));
+            mv = max(mv, abs(v_in.data[c0 + i]));
+        }
+        float sgmk = subgroupMax(mk), sgmv = subgroupMax(mv);
+        if (subgroupElect()) { s_red[gl_SubgroupID] = sgmk; s_red[4u + gl_SubgroupID] = sgmv; }
+        barrier();
+        if (tid == 0u) {
+            float tk = s_red[0], tv = s_red[4];
+            for (uint g = 1u; g < gl_NumSubgroups; ++g) { tk = max(tk, s_red[g]); tv = max(tv, s_red[4u + g]); }
+            s_red[0] = uintBitsToFloat(scale_byte_of(tk));
+            s_red[1] = uintBitsToFloat(scale_byte_of(tv));
+        }
+        barrier();
+        uint sbk = floatBitsToUint(s_red[0]);
+        uint sbv = floatBitsToUint(s_red[1]);
+        float invk = scale_inv_of(sbk), invv = scale_inv_of(sbv);
+        for (uint i = tid; i < glen; i += 256u) {
+            kv_dst.data[c0 + i]       = uint8_t(enc_e4m3(k_in.data[c0 + i] * invk));
+            kv_dst.data[hd4 + c0 + i] = uint8_t(enc_e4m3(v_in.data[c0 + i] * invv));
+        }
+        if (tid == 0u) {
+            kv_dst.data[2u * hd4 + grp]      = uint8_t(sbk);
+            kv_dst.data[2u * hd4 + ng + grp] = uint8_t(sbv);
+        }
+        barrier();
+    }
+
+    // Quantize IK as one group
+    float mi = 0.0;
+    for (uint i = tid; i < id; i += 256u) mi = max(mi, abs(s_tmp[i]));
+    float sgmi = subgroupMax(mi);
+    if (subgroupElect()) s_red[gl_SubgroupID] = sgmi;
+    barrier();
+    if (tid == 0u) {
+        float ti = s_red[0];
+        for (uint g = 1u; g < gl_NumSubgroups; ++g) ti = max(ti, s_red[g]);
+        s_red[0] = uintBitsToFloat(scale_byte_of(ti));
+    }
+    barrier();
+    uint sbi = floatBitsToUint(s_red[0]);
+    float invi = scale_inv_of(sbi);
+    for (uint i = tid; i < id; i += 256u) {
+        ik_dst.data[i] = uint8_t(enc_e4m3(s_tmp[i] * invi));
+    }
+    if (tid == 0u) ik_dst.data[id4] = uint8_t(sbi);
+}

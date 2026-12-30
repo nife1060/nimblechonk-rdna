@@ -1,0 +1,86 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Utility kernels for linear.h:
+//   mode 0: rht_rotate_batch (block_len = 64 or 128) — Grid (cols / block_len, M, 1), Local 128
+//   mode 1: mat_cols_to_rows (transpose wt[cols][rows] -> w[nr][cols] and st[cols/32][rows] -> s[nr][cols/32])
+//           Grid (ceil(cols / 16), ceil(nr / 16), 1), Local 256 (16x16)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t src_addr;
+    uint64_t src2_addr;  // st for mode 1
+    uint64_t dst_addr;
+    uint64_t dst2_addr;  // s for mode 1
+    uint p0;             // mode 0: ldx        | mode 1: total_rows
+    uint p1;             // mode 0: cols       | mode 1: cols
+    uint p2;             // mode 0: block_len  | mode 1: r0
+    uint p3;             // mode 0: mode       | mode 1: nr
+    uint mode;
+    uint pad;
+} pc;
+
+shared float s_blk[128];
+
+float rht_sign(uint i) {
+    uint64_t x = (uint64_t(i) * 0x9E3779B97F4A7C15ul) ^ 0xCAFEBABE12345678ul;
+    x ^= x >> 30ul; x *= 0xBF58476D1CE4E5B9ul;
+    x ^= x >> 27ul; x *= 0x94D049BB133111EBul;
+    x ^= x >> 31ul;
+    return ((x & 1ul) != 0ul) ? 1.0 : -1.0;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // Random Hadamard Transform (RHT-64 / RHT-128): sign flip + FWHT / sqrt(block_len)
+        uint bl = pc.p2;
+        uint blk = gl_WorkGroupID.x;
+        uint m = gl_WorkGroupID.y;
+        uint ldx = pc.p0;
+        uint cols = pc.p1;
+        if (tid < bl) {
+            float v = F32RO(pc.src_addr + (uint64_t(m) * uint64_t(ldx) + uint64_t(blk * bl + tid)) * 4ul).data[0];
+            s_blk[tid] = v * rht_sign(tid);
+        }
+        barrier();
+        for (uint h = 1u; h < bl; h <<= 1u) {
+            float v = (tid < bl) ? s_blk[tid] : 0.0;
+            float p = (tid < bl) ? s_blk[tid ^ h] : 0.0;
+            barrier();
+            if (tid < bl) {
+                s_blk[tid] = ((tid & h) == 0u) ? (v + p) : (p - v);
+            }
+            barrier();
+        }
+        if (tid < bl) {
+            float scale = inversesqrt(float(bl));
+            F32Buf(pc.dst_addr + (uint64_t(m) * uint64_t(cols) + uint64_t(blk * bl + tid)) * 4ul).data[0] = s_blk[tid] * scale;
+        }
+        return;
+    }
+
+    // mode 1: mat_cols_to_rows — Grid (ceil(cols/16), ceil(nr/8), 1), Local 128 (16 cols x 8 rows)
+    uint lc = tid & 15u;
+    uint lr = tid >> 4u;
+    uint c = gl_WorkGroupID.x * 16u + lc;
+    uint r = gl_WorkGroupID.y * 8u + lr;
+    uint total_rows = pc.p0;
+    uint cols = pc.p1;
+    uint r0 = pc.p2;
+    uint nr = pc.p3;
+    if (c < cols && r < nr) {
+        uint gr = r0 + r;
+        U8Buf(pc.dst_addr + uint64_t(r) * uint64_t(cols)).data[c] =
+            U8RO(pc.src_addr + uint64_t(c) * uint64_t(total_rows)).data[gr];
+        if ((c & 31u) == 0u) {
+            uint nb = cols >> 5u;
+            uint blk = c >> 5u;
+            U8Buf(pc.dst2_addr + uint64_t(r) * uint64_t(nb)).data[blk] =
+                U8RO(pc.src2_addr + uint64_t(blk) * uint64_t(total_rows)).data[gr];
+        }
+    }
+}

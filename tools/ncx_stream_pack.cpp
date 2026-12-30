@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
             if (it == pending.end()) break;
             SpoolRef sr = it->second;
             if (copy_buf.size() < sr.padded_len) copy_buf.resize(sr.padded_len);
-            if (fseeko(spool_fp, (off_t)sr.spool_off, SEEK_SET) != 0 ||
+            if (fseeko(spool_fp, (long long)sr.spool_off, SEEK_SET) != 0 ||
                 !read_exact(spool_fp, copy_buf.data(), sr.padded_len)) {
                 fprintf(stderr, "ncx_stream_pack: spool read error at g=%u\n", sr.g);
                 std::exit(2);
@@ -244,7 +244,7 @@ int main(int argc, char** argv) {
                     if (!spool_fp) { perror("fopen spool"); return 1; }
                     spool_end = 0;
                 }
-                if (fseeko(spool_fp, (off_t)spool_end, SEEK_SET) != 0 ||
+                if (fseeko(spool_fp, (long long)spool_end, SEEK_SET) != 0 ||
                     !write_exact(spool_fp, er.bytes.data(), er.bytes.size())) {
                     fprintf(stderr, "ncx_stream_pack: spool write error at g=%u\n", er.g);
                     return 1;
@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
 
     // Portable POSIX self-verification (avoids O_DIRECT / io_uring issues on container overlayfs)
     auto pread_exact = [](FILE* f, u64 off, void* dst, size_t n) -> bool {
-        if (fseeko(f, (off_t)off, SEEK_SET) != 0) return false;
+        if (fseeko(f, (long long)off, SEEK_SET) != 0) return false;
         return read_exact(f, dst, n);
     };
     FILE* vfp = fopen(out_path.c_str(), "rb");

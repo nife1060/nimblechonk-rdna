@@ -1,0 +1,111 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_realtime_clock : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32Buf {
+    uint data[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer F32Buf {
+    float data[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t yc_addr;      // host-mapped CPU expert output payload (n floats, e.g. 768 = 3 KB)
+    uint64_t bell_addr;    // host-mapped u32 doorbell word written by CPU
+    uint64_t res_addr;     // host-mapped u32 result word written by GPU (2*want or 2*want+1)
+    uint64_t spin_addr;    // host-mapped u32 array: spin ticks written at [layer_idx]
+    uint64_t run_addr;     // device u32 run_if word
+    uint64_t out_addr;     // device/host u32 checksum output array: written at [layer_idx]
+    uint n;                // float count in yc (e.g. 768)
+    uint want;             // expected doorbell value
+    uint layer_idx;        // 0..27
+    uint limit_ticks;      // GPU realtime clock ticks timeout (e.g. 200000 for 2 ms @ 100 MHz)
+    uint use_vmm;          // 1 = VMM acquire+makeVisible, 0 = plain coherent atomicOr
+    uint pad;
+} pc;
+
+shared uint s_ok;
+shared uint s_red[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (tid == 0u) {
+        U32Buf bell = U32Buf(pc.bell_addr);
+        uint64_t t0 = clockRealtimeEXT();
+        uint64_t t = t0;
+        uint ok = 0u;
+        for (;;) {
+            uint v;
+            if (pc.use_vmm != 0u) {
+                v = atomicLoad(bell.data[0], gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                               gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+            } else {
+                v = atomicOr(bell.data[0], 0u);
+            }
+            if (v == pc.want) {
+                ok = 1u;
+                break;
+            }
+            t = clockRealtimeEXT();
+            if ((t - t0) >= uint64_t(pc.limit_ticks)) {
+                break;
+            }
+        }
+        t = clockRealtimeEXT();
+        uint64_t dt = t - t0;
+        uint dt32 = (dt > 0xFFFFFFFEul) ? 0xFFFFFFFEu : uint(dt);
+
+        U32Buf run_buf = U32Buf(pc.run_addr);
+        atomicStore(run_buf.data[0], ok, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+
+        if (pc.spin_addr != 0ul) {
+            U32Buf spin_buf = U32Buf(pc.spin_addr);
+            atomicStore(spin_buf.data[pc.layer_idx], dt32, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+        if (pc.res_addr != 0ul) {
+            U32Buf res_buf = U32Buf(pc.res_addr);
+            atomicStore(res_buf.data[0], 2u * pc.want + (ok != 0u ? 0u : 1u),
+                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+        s_ok = ok;
+    }
+
+    barrier();
+    if (s_ok == 0u) return;
+
+    // Make host writes to yc visible to all threads in this workgroup
+    if (pc.use_vmm != 0u) {
+        memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+    } else {
+        memoryBarrierBuffer();
+    }
+
+    // Read all n floats of CPU payload yc and compute exact XOR-fold of float bits to verify zero stale reads
+    F32Buf yc = F32Buf(pc.yc_addr);
+    uint acc = 0u;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        uint bits = floatBitsToUint(yc.data[i]);
+        acc ^= (bits * 16777619u) ^ (i * 2654435761u);
+    }
+    s_red[tid] = acc;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] ^= s_red[tid + s];
+        barrier();
+    }
+
+    if (tid == 0u && pc.out_addr != 0ul) {
+        U32Buf out_buf = U32Buf(pc.out_addr);
+        atomicStore(out_buf.data[pc.layer_idx], s_red[0], gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                    gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    }
+}

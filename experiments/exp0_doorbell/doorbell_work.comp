@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_realtime_clock : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf {
+    uvec4 data[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Out {
+    uint data[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t src_addr;   // VRAM buffer to stream (simulates VRAM expert + dense read)
+    uint64_t sink_addr;  // tiny sink buffer (prevents DCE) + clock calibration
+    uint vec4_count;     // number of uvec4 elements to read across grid
+    uint iters;          // repeat passes
+    uint mode;           // 0 = VRAM read work, 1 = clock calibrate busy loop (iters = target ticks)
+    uint pad;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+
+    if (pc.mode == 1u) {
+        // Measure clockRealtimeEXT() ticks elapsed during a known compute loop or busy spin
+        if (gid == 0u) {
+            uint64_t t0 = clockRealtimeEXT();
+            uint64_t t1 = t0;
+            while ((t1 - t0) < uint64_t(pc.iters)) {
+                t1 = clockRealtimeEXT();
+            }
+            U32Out sink = U32Out(pc.sink_addr);
+            sink.data[0] = uint(t0 & 0xFFFFFFFFul);
+            sink.data[1] = uint(t0 >> 32u);
+            sink.data[2] = uint(t1 & 0xFFFFFFFFul);
+            sink.data[3] = uint(t1 >> 32u);
+        }
+        return;
+    }
+
+    Vec4Buf src = Vec4Buf(pc.src_addr);
+    uvec4 acc = uvec4(0u);
+    for (uint r = 0u; r < pc.iters; ++r) {
+        for (uint i = gid; i < pc.vec4_count; i += stride) {
+            acc ^= src.data[i];
+        }
+    }
+    uint x = acc.x ^ acc.y ^ acc.z ^ acc.w;
+    if (x == 0xDEADBEEFu) {
+        U32Out sink = U32Out(pc.sink_addr);
+        sink.data[0] = x;
+    }
+}

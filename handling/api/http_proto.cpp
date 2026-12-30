@@ -1,9 +1,17 @@
 // http_proto.cpp — POSIX HTTP/1.1 framing, static asset safety, auth, and OpenAI message parsing.
 #include "api/http_proto.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#else
 #include <poll.h>
 #include <strings.h>
 #include <sys/socket.h>
+#endif
 
 #include <cctype>
 #include <cstdio>
@@ -17,7 +25,8 @@ namespace nc {
 
 std::string resolve_path(const std::string& root_dir, const std::string& p) {
     if (p.empty()) return p;
-    if (p[0] == '/') return p;
+    if (p[0] == '/' || p[0] == '\\') return p;
+    if (p.size() >= 2 && p[1] == ':') return p;
     return root_dir + "/" + p;
 }
 
@@ -77,7 +86,12 @@ const char* mime_for_path(const std::string& p) {
 bool send_all(int fd, const char* data, size_t len) {
     size_t off = 0;
     while (off < len) {
+#ifdef _WIN32
+        int chunk = (int)std::min<size_t>(len - off, 1u << 20);
+        int w = send((SOCKET)fd, data + off, chunk, 0);
+#else
         ssize_t w = send(fd, data + off, len - off, MSG_NOSIGNAL);
+#endif
         if (w <= 0) return false;
         off += (size_t)w;
     }
@@ -89,6 +103,19 @@ bool send_str(int fd, const std::string& s) {
 }
 
 bool is_client_disconnected(int fd) {
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+    pfd.fd = (SOCKET)fd;
+    pfd.events = POLLRDNORM;
+    int r = WSAPoll(&pfd, 1, 0);
+    if (r <= 0) return false;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+    if (pfd.revents & POLLRDNORM) {
+        u_long avail = 0;
+        if (ioctlsocket((SOCKET)fd, FIONREAD, &avail) == 0 && avail == 0) return true;
+    }
+    return false;
+#else
     struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLIN | POLLERR | POLLHUP | POLLRDHUP;
@@ -101,6 +128,7 @@ bool is_client_disconnected(int fd) {
         if (n == 0) return true;
     }
     return false;
+#endif
 }
 
 void send_http_body(int fd, int status, const char* status_text,

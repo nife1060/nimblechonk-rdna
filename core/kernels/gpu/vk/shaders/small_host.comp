@@ -1,0 +1,65 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+
+// Zero-copy host readback & completion signaling (small.h to_host, signal_host, copy_floats, nop_kernels).
+//   mode 0: to_host (1 WG of 256 threads copies n floats src -> host-mapped dst, release fence, atomicStore flag = seq)
+//   mode 1: signal_host (1 thread release fence + atomicStore flag = seq)
+//   mode 2: copy_floats (grid = ceil(n/256), dst[i] = src[i])
+//   mode 3: nop
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint64_t flag_addr;
+    uint64_t run_if_addr;
+    uint n;
+    uint seq;
+    uint mode;
+    uint pad;
+} pc;
+
+void main() {
+    if (pc.mode == 3u) return;
+
+    if (pc.mode == 2u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < pc.n) {
+            F32Buf(pc.dst_addr).data[i] = F32RO(pc.src_addr).data[i];
+        }
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 1u) {
+        if (tid == 0u) {
+            memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+            atomicStore(U32CohBuf(pc.flag_addr).data[0], pc.seq,
+                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+        return;
+    }
+
+    // mode 0: to_host
+    if (pc.run_if_addr != 0ul) {
+        uint ok = atomicLoad(U32CohBuf(pc.run_if_addr).data[0], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+        if (ok != 1u) return;
+    }
+    F32RO src = F32RO(pc.src_addr);
+    F32CohBuf dst = F32CohBuf(pc.dst_addr);
+    for (uint i = tid; i < pc.n; i += 256u) {
+        dst.data[i] = src.data[i];
+    }
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    barrier();
+    if (tid == 0u) {
+        memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        atomicStore(U32CohBuf(pc.flag_addr).data[0], pc.seq,
+                    gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                    gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    }
+}

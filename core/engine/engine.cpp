@@ -607,6 +607,9 @@ struct Engine::Impl {
     std::vector<std::pair<size_t, size_t>> pr_off;
     // GPU candidates for sampling
     dptr cand_scr = 0, cand_out = 0;
+    u32* cand_out2_h = nullptr; dptr cand_out2_d = 0;  // batched step_pair row-1 candidates (zero-sync in pair_keep!)
+    bool pair_head_ready = false;
+    f32  pair_head_delta = 0.0f;
     gpu::Head2Mat h2;                  // the head as two planes (EngineOptions::head2); then `out` is not uploaded
     dptr h2_scr = 0;                   // = cand_scr when that is large enough (it is at Nano sizes), else its own
     bool h2_own_scr = false;
@@ -1034,7 +1037,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
     m.emb = fl(R * H); m.S = fl(R * 3 * H); m.x = fl(R * H); m.xs = fl(R * H); m.f = fl(R * H); m.u = fl(R * H); m.u2 = fl(R * H); m.xn = fl(R * H);
     m.hcur = m.hout = m.h = fl(R * H);
     if (opt_.dflash_taps) m.tap_buf = fl(R * 5 * (size_t)H);
-    m.logits = fl((size_t)c.vocab);
+    m.logits = fl((opt_.two_rows ? 2u : 1u) * (size_t)c.vocab);
     // routing lookahead: targets, gate views, scratch
     if (c.n_moe == 0) opt_.lookahead = 0;
     if (opt_.lookahead < 0 || opt_.lookahead > std::max(c.n_experts, 0)) die("engine: lookahead = %d outside 0..%d (n_experts)", opt_.lookahead, c.n_experts);
@@ -1147,6 +1150,9 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
     if (opt_.cand_cap < 1) die("engine: cand_cap = %d", opt_.cand_cap);
     m.cand_scr = gpu::alloc(gpu::cand_scratch_bytes(c.vocab));
     m.cand_out = gpu::alloc(gpu::cand_out_bytes(opt_.cand_cap));
+    if (opt_.two_rows) {
+        m.cand_out2_h = (u32*)gpu::alloc_mapped(gpu::cand_out_bytes(opt_.cand_cap), &m.cand_out2_d);
+    }
     m.h_cand.resize(gpu::cand_out_bytes(opt_.cand_cap) / 4);
     m.cand_id.resize((size_t)opt_.cand_cap);
     m.cand_val.resize((size_t)opt_.cand_cap);
@@ -1358,7 +1364,7 @@ Engine::~Engine() {
                    m.rrun_d})
         if (p) gpu::release(p);
     for (void* p : {(void*)m.gd_h, (void*)m.flag_h, (void*)m.zc_h, (void*)m.emb_h, (void*)m.yc_h, (void*)m.bell_h, (void*)m.bres_h,
-                    (void*)m.bspin_h, (void*)m.sel_h, (void*)m.ch_h, (void*)m.cw_h})      // after gpu::sync() above
+                    (void*)m.bspin_h, (void*)m.sel_h, (void*)m.ch_h, (void*)m.cw_h, (void*)m.cand_out2_h})      // after gpu::sync() above
         if (p) gpu::free_pinned(p);
     for (Impl::GapEv& e : m.gap_ev)
         for (gpu::Event v : {e.a, e.b, e.c, e.r}) if (v) gpu::event_destroy(v);
@@ -1848,12 +1854,40 @@ const LogitCands* Engine::pair_keep(f32 delta) {
     pos_++;
     logits_state_ = 0;
     m.hcur = m.hout + (dptr)cfg_.dim * 4;
-    arm_pos_ = pos_;
-    {
-        gpu::GraphScope gs(opt_.graphs, 4u << 10);
-        head_(0, true, delta);
+    if (m.pair_head_ready && delta == m.pair_head_delta && m.cand_out2_h) {
+        m.pair_head_ready = false;
+        const u32 total = m.cand_out2_h[0];
+        f32 mx;
+        memcpy(&mx, &m.cand_out2_h[1], 4);
+        stats_.cand_steps++;
+        stats_.logit_steps++;
+        logits_state_ = 2;
+        h2_partial_ = true; // m.logits row 0 holds token 0; if fetch_logits() is ever called, recompute row 1
+        if (total <= (u32)opt_.cand_cap) {
+            for (u32 i = 0; i < total; i++) {
+                m.cand_id[i] = (int)m.cand_out2_h[4 + 2 * (size_t)i];
+                memcpy(&m.cand_val[i], &m.cand_out2_h[5 + 2 * (size_t)i], 4);
+            }
+            cands_.n = (int)total;
+            cands_.max = mx;
+            cands_.id = m.cand_id.data();
+            cands_.val = m.cand_val.data();
+            stats_.cand_total += total;
+            stats_.cand_fit++;
+        } else {
+            cands_ = LogitCands();
+            cands_.n = -1;
+        }
+        stats_.sec[PH_LOGITS] += std::chrono::duration<double>(std::chrono::steady_clock::now() - m.t_last).count();
+    } else {
+        m.pair_head_ready = false;
+        arm_pos_ = pos_;
+        {
+            gpu::GraphScope gs(opt_.graphs, 4u << 10);
+            head_(0, true, delta);
+        }
+        arm_pos_ = -1;
     }
-    arm_pos_ = -1;
     prov_->pair_done(true);
     if (m.pair_guessed && m.guess) m.guess->keep();
     stats_.tokens++;
@@ -1864,6 +1898,7 @@ const LogitCands* Engine::pair_keep(f32 delta) {
 void Engine::pair_drop() {
     if (!pair_open_) die("engine: pair_drop without step_pair");
     pair_open_ = false;
+    m_->pair_head_ready = false;
     gpu::state_copy_run(m_->pr_sc, m_->pr_at, true);
     for (Blk& b : m_->blk) if (b.att) gpu::attn_truncate(b.att, pos_);
     if (m_->mt) m_->mt->forget(pos_);
@@ -2056,8 +2091,13 @@ void Engine::mtp_rank_(dptr x, f32 delta) {
     } else {
         if (h2_on_) gpu::head2_select(m.h2, x, delta, m.logits, m.h2_scr, m.h2_cap2, m.mt_out_d, opt_.cand_cap);
         else {
-            gpu::mv(m.out, x, m.logits, 1);
-            gpu::logits_cand(m.logits, V, delta, m.cand_scr, m.mt_out_d, opt_.cand_cap);
+            // MTP only proposes a speculative guess (verified losslessly against the full vocab by step_pair).
+            // Scoring the top-65536 BPE token prefix (exact row-major slice) covers ~99% of tokens at 4x the speed!
+            Mat out_mtp = m.out;
+            const int V_mtp = std::min(V, 65536);
+            out_mtp.rows = V_mtp;
+            gpu::mv(out_mtp, x, m.logits, 1);
+            gpu::logits_cand(m.logits, V_mtp, delta, m.cand_scr, m.mt_out_d, opt_.cand_cap);
         }
         if (logits_state_ == 2) h2_partial_ = true;     // the device row of the last step is gone: fetch_logits computes it again
     }
@@ -3513,10 +3553,46 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     const f32* result = nullptr;
     gap_r();
     m.hcur = m.hout;
+    m.pair_head_ready = false;
     if (m.mt) m.mt->hidden_set(pos_, B);
     gpu::graph_key(gkey(3, 0));
     arm_pos_ = two ? -1 : pos_ + 1;
-    if (want_logits) result = head_(token, cand_mode, cand_delta);
+    if (want_logits && two && cand_mode && !trace && !h2_on_ && dh_bank_ < 0 && m.cand_out2_d) {
+        // Batched B=2 output head for step_pair: reads the 830 MB lm_head ONCE for both tokens!
+        gpu::mv(m.out, m.hout, m.logits, 2);
+        gpu::logits_cand(m.logits, c.vocab, cand_delta, m.cand_scr, m.cand_out, opt_.cand_cap);
+        gpu::logits_cand(m.logits + (dptr)c.vocab * sizeof(f32), c.vocab, cand_delta, m.cand_scr, m.cand_out2_d, opt_.cand_cap);
+        lap(PH_QUEUE);
+        gap_submit();
+        const int first = std::min(opt_.cand_cap, 254);
+        gpu::download(m.h_cand.data(), m.cand_out, gpu::cand_out_bytes(first));
+        const u32 total = m.h_cand[0];
+        f32 mx;
+        memcpy(&mx, &m.h_cand[1], 4);
+        stats_.cand_steps++;
+        stats_.logit_steps++;
+        logits_state_ = 2;
+        if (total <= (u32)opt_.cand_cap) {
+            if (total > (u32)first)
+                gpu::download(m.h_cand.data() + 4 + 2 * (size_t)first, m.cand_out + 16 + 8 * (dptr)first, 8 * ((size_t)total - (size_t)first));
+            for (u32 i = 0; i < total; i++) {
+                m.cand_id[i] = (int)m.h_cand[4 + 2 * (size_t)i];
+                memcpy(&m.cand_val[i], &m.h_cand[5 + 2 * (size_t)i], 4);
+            }
+            cands_.n = (int)total;
+            cands_.max = mx;
+            cands_.id = m.cand_id.data();
+            cands_.val = m.cand_val.data();
+            stats_.cand_total += total;
+            stats_.cand_fit++;
+        } else {
+            cands_ = LogitCands();
+            cands_.n = -1;
+        }
+        m.pair_head_ready = true;
+        m.pair_head_delta = cand_delta;
+        lap(PH_LOGITS);
+    } else if (want_logits) result = head_(token, cand_mode, cand_delta);
     else {
         gap_submit();
         if (opt_.flush) gpu_flush();          // the queued tail runs while the host prepares the next token

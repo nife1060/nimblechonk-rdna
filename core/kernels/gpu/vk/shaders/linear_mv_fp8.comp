@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// High-bandwidth 100%-Coalesced Wave64 MXFP8 (E4M3 + E8M0 per 32) GEMV (B = 1..8).
+// - Two adjacent lanes share each 32-byte E4M3 block -> 32 lanes issue ONE contiguous 512B burst per iter.
+// - 1 KiB float LDS LUT s_e4m3[256] (1 ds_read_b32 vs 6 VALU ops per weight!).
+// - Streams 1 uint (4 weights) at a time with scalar bdot[SPEC_B] so B=2 stays ultra-low VGPR (max occupancy!).
+// Grid: (ceil(rows / 8), 1, 1), Local: 256 threads (4 Wave64s, 8 rows/WG, 32 lanes/row).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_B = 1u;
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;     // [rows][cols] U8 E4M3
+    uint64_t s_addr;     // [rows][cols/32] U8 E8M0
+    uint64_t x_addr;     // [B][cols] F32
+    uint64_t y_addr;     // [B][rows] F32
+    uint rows;
+    uint cols;
+    uint fused_act;      // 1 = apply clamped_relu2(v, clamp_val)
+    float clamp_val;
+} pc;
+
+shared float s_e4m3[256];
+
+vec4 lut4(uint w) {
+    return vec4(s_e4m3[ w         & 0xFFu],
+                s_e4m3[(w >>  8u) & 0xFFu],
+                s_e4m3[(w >> 16u) & 0xFFu],
+                s_e4m3[(w >> 24u) & 0xFFu]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    s_e4m3[tid] = decode_e4m3(tid);
+    barrier();
+
+    uint row_in_wg = tid >> 5u;   // 0..7
+    uint lane32 = tid & 31u;      // 0..31
+    uint row = gl_WorkGroupID.x * 8u + row_in_wg;
+    if (row >= pc.rows) return;
+
+    uint n_v16 = pc.cols >> 4u;
+    uint nb = pc.cols >> 5u;
+    Uvec4RO w_row = Uvec4RO(pc.w_addr + uint64_t(row) * uint64_t(pc.cols));
+    U8RO    s_row = U8RO(pc.s_addr + uint64_t(row) * uint64_t(nb));
+
+    float acc[SPEC_B];
+    for (uint b = 0u; b < SPEC_B; ++b) acc[b] = 0.0;
+
+    uint64_t x_row_stride = uint64_t(pc.cols) * 4ul;
+
+    for (uint v = lane32; v < n_v16; v += 32u) {
+        uvec4 w = w_row.data[v];
+        uint sb = uint(s_row.data[v >> 1u]);
+        float s1 = e8m0_sc1(sb);
+        float s2 = e8m0_sc2(sb);
+
+        uint64_t x_off = uint64_t(v) * 64ul;
+        float bdot[SPEC_B];
+        for (uint b = 0u; b < SPEC_B; ++b) bdot[b] = 0.0;
+
+        {
+            vec4 d = lut4(w.x);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off).data[0];
+                bdot[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot[b]))));
+            }
+        }
+        {
+            vec4 d = lut4(w.y);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off).data[1];
+                bdot[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot[b]))));
+            }
+        }
+        {
+            vec4 d = lut4(w.z);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off).data[2];
+                bdot[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot[b]))));
+            }
+        }
+        {
+            vec4 d = lut4(w.w);
+            for (uint b = 0u; b < SPEC_B; ++b) {
+                vec4 xv = Vec4RO(pc.x_addr + uint64_t(b) * x_row_stride + x_off).data[3];
+                bdot[b] = fma(d.w, xv.w, fma(d.z, xv.z, fma(d.y, xv.y, fma(d.x, xv.x, bdot[b]))));
+            }
+        }
+
+        for (uint b = 0u; b < SPEC_B; ++b) {
+            acc[b] += (bdot[b] * s1) * s2;
+        }
+    }
+
+    F32Buf yb = F32Buf(pc.y_addr);
+    for (uint b = 0u; b < SPEC_B; ++b) {
+        float v = acc[b];
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        if (lane32 == 0u) {
+            if (pc.fused_act != 0u) v = clamped_relu2(v, pc.clamp_val);
+            yb.data[b * pc.rows + row] = v;
+        }
+    }
+}

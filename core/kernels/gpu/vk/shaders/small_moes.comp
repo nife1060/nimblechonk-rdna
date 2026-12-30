@@ -1,0 +1,183 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_realtime_clock : require
+#include "common.glsl"
+
+// Rank-order MoE routed sum + latent RMSNorm with optional coherent-BDA doorbell gate & bounded GPU clock timeout.
+// Fast path for n == 768 (Mistral 5 Nano) uses 128-bit Vec4CohRO PCIe loads (3x fewer uncached PCIe reads!)
+// and keeps the exact rank-order sum in a vec4 VGPR (zero temp global write/re-read of y_addr!).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t yg_addr;
+    uint64_t yc_addr;
+    uint64_t args_addr;   // device or host-mapped {mask, w[32]} per row
+    uint64_t gain_addr;
+    uint64_t z_addr;      // optional trace output (0 = unused)
+    uint64_t y_addr;
+    uint64_t bell_addr;   // host-mapped u32 doorbell (0 = ungated)
+    uint64_t run_addr;    // device u32 run_if word
+    uint64_t res_addr;    // host-mapped u32 outcome word (2*want or 2*want+1)
+    uint64_t spin_addr;   // host-mapped u32 spin time in us (0 = unused)
+    uint n;               // latent dim (e.g. 768)
+    uint k;               // top_k (<= 32)
+    uint B;               // batch rows (1..8)
+    uint want;            // doorbell sequence number
+    uint limit_ticks;     // GPU realtime clock ticks timeout
+    uint flags;           // 0 = ungated, 1 = gated, 2 = chained
+    float eps;
+    float inv_mhz;
+} pc;
+
+shared uint s_ok;
+shared uint s_mask;
+shared float s_w[32];
+shared float s_red[8];
+shared float s_inv;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // 1. Optional coherent doorbell gate (one thread spins on MT#7 AMD-coherent host-mapped word)
+    if (pc.flags != 0u && pc.bell_addr != 0ul) {
+        if (tid == 0u) {
+            uint ok = 0u;
+            U32CohBuf run_buf = U32CohBuf(pc.run_addr);
+            bool proceed = true;
+            if (pc.flags == 2u) {
+                uint prev = atomicLoad(run_buf.data[0], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+                if (prev != 1u) proceed = false;
+            }
+            if (proceed) {
+                U32CohBuf bell = U32CohBuf(pc.bell_addr);
+                uint64_t t0 = clockRealtimeEXT();
+                uint64_t t = t0;
+                for (;;) {
+                    uint v = atomicLoad(bell.data[0], gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                        gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+                    if (v == pc.want) { ok = 1u; break; }
+                    if (pc.flags == 2u && int(v - pc.want) > 0) break;
+                    t = clockRealtimeEXT();
+                    if ((t - t0) >= uint64_t(pc.limit_ticks)) break;
+                }
+                t = clockRealtimeEXT();
+                atomicStore(run_buf.data[0], ok, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+                if (pc.spin_addr != 0ul) {
+                    uint us = uint(float(t - t0) * pc.inv_mhz);
+                    U32CohBuf(pc.spin_addr).data[0] = us;
+                }
+                if (pc.res_addr != 0ul) {
+                    atomicStore(U32CohBuf(pc.res_addr).data[0], 2u * pc.want + (ok != 0u ? 0u : 1u),
+                                gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+                }
+            }
+            s_ok = ok;
+        }
+        barrier();
+        if (s_ok == 0u) return;
+        memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+    }
+
+    uint n = pc.n;
+    uint k = pc.k;
+    uint B = pc.B;
+    uint arg_stride = (pc.flags == 2u) ? (1u + k) : 36u;
+
+    // Fast path: n == 768 (192 vec4s -> tid < 192 handles 1 vec4 each with 128-bit PCIe loads & 0 temp global writes!)
+    if (n == 768u) {
+        for (uint b = 0u; b < B; ++b) {
+            if (tid <= k) {
+                U32CohBuf ab = U32CohBuf(pc.args_addr + uint64_t(b) * uint64_t(arg_stride) * 4ul);
+                if (tid == 0u) s_mask = ab.data[0];
+                else s_w[tid - 1u] = uintBitsToFloat(ab.data[tid]);
+            }
+            barrier();
+
+            uint mask = s_mask;
+            uint64_t row_off = uint64_t(b) * (768ul * 4ul);
+            uint64_t pair_off = uint64_t(b) * uint64_t(k) * (768ul * 4ul);
+
+            precise vec4 tv = vec4(0.0);
+            float ss = 0.0;
+            if (tid < 192u) {
+                Vec4RO    yg = Vec4RO(pc.yg_addr + pair_off);
+                Vec4CohRO yc = Vec4CohRO(pc.yc_addr + pair_off);
+                for (uint i = 0u; i < k; ++i) {
+                    vec4 xv = (((mask >> i) & 1u) != 0u) ? yg.data[i * 192u + tid] : yc.data[i * 192u + tid];
+                    precise vec4 prod = vec4(s_w[i]) * xv;
+                    tv = tv + prod;
+                }
+                if (pc.z_addr != 0ul) Vec4Buf(pc.z_addr + row_off).data[tid] = tv;
+                ss = fma(tv.w, tv.w, fma(tv.z, tv.z, fma(tv.y, tv.y, tv.x * tv.x)));
+            }
+
+            float sg = subgroupAdd(ss);
+            if (subgroupElect()) s_red[gl_SubgroupID] = sg;
+            barrier();
+            if (tid == 0u) {
+                float tot = 0.0;
+                for (uint g = 0u; g < gl_NumSubgroups; ++g) tot += s_red[g];
+                s_inv = 1.0 / sqrt(tot * (1.0 / 768.0) + pc.eps);
+            }
+            barrier();
+
+            if (tid < 192u) {
+                vec4 gv = (pc.gain_addr != 0ul) ? Vec4RO(pc.gain_addr).data[tid] : vec4(1.0);
+                Vec4Buf(pc.y_addr + row_off).data[tid] = tv * s_inv * gv;
+            }
+            barrier();
+        }
+        return;
+    }
+
+    // General fallback path
+    for (uint b = 0u; b < B; ++b) {
+        if (tid <= k) {
+            U32CohBuf ab = U32CohBuf(pc.args_addr + uint64_t(b) * uint64_t(arg_stride) * 4ul);
+            if (tid == 0u) s_mask = ab.data[0];
+            else s_w[tid - 1u] = uintBitsToFloat(ab.data[tid]);
+        }
+        barrier();
+
+        uint mask = s_mask;
+        uint64_t row_off = uint64_t(b) * uint64_t(n) * 4ul;
+        uint64_t pair_off = uint64_t(b) * uint64_t(k) * uint64_t(n) * 4ul;
+        F32RO yg = F32RO(pc.yg_addr + pair_off);
+        F32CohBuf yc = F32CohBuf(pc.yc_addr + pair_off);
+        F32Buf yb = F32Buf(pc.y_addr + row_off);
+
+        float ss = 0.0;
+        for (uint c = tid; c < n; c += 256u) {
+            precise float t = 0.0;
+            for (uint i = 0u; i < k; ++i) {
+                float x = (((mask >> i) & 1u) != 0u) ? yg.data[i * n + c] : yc.data[i * n + c];
+                precise float prod = s_w[i] * x;
+                t = t + prod;
+            }
+            if (pc.z_addr != 0ul) F32Buf(pc.z_addr + row_off).data[c] = t;
+            yb.data[c] = t;
+            ss = fma(t, t, ss);
+        }
+
+        float sg = subgroupAdd(ss);
+        if (subgroupElect()) s_red[gl_SubgroupID] = sg;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) tot += s_red[g];
+            s_inv = 1.0 / sqrt(tot / float(n) + pc.eps);
+        }
+        barrier();
+
+        float kk = s_inv;
+        for (uint c = tid; c < n; c += 256u) {
+            float v = yb.data[c];
+            float g = (pc.gain_addr != 0ul) ? F32RO(pc.gain_addr).data[c] : 1.0;
+            yb.data[c] = v * kk * g;
+        }
+        barrier();
+    }
+}

@@ -1,0 +1,86 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// High-occupancy Wave64 LDS-LUT256 (f16vec2, 1 KiB LDS) Native MXFP4 Routed Expert Phase 1:
+//   g[p][row] = clamped_relu2(W1[row, :] . r[inp_idx], clamp_val).
+//   Reads r[inp_idx] directly via Vec4RO (3 KiB vector stays 100% resident in RDNA 3 L0/L1 cache!)
+//   with f16vec2 LUT (single ds_read_b32, zero bank conflicts, 1 KiB LDS -> max wave occupancy!).
+// Grid: (ceil(hidden / 32), n_pairs, 1), Local: 256 threads (4 Wave64s, 32 rows/WG, 8 lanes/row).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t pairs_addr;
+    uint64_t count_addr;
+    uint64_t r_addr;
+    uint64_t g_addr;
+    uint latent;
+    uint hidden;
+    uint r_stride;
+    uint n_pairs;
+    float clamp_val;
+    uint pad0;
+} pc;
+
+shared f16vec2 s_e2m1x2[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint p = gl_WorkGroupID.y;
+
+    uint np = (pc.count_addr != 0ul) ? U32RO(pc.count_addr).data[0] : pc.n_pairs;
+    if (p >= np) return;
+
+    s_e2m1x2[tid] = f16vec2(float16_t(E2M1_LUT[tid & 0xFu]), float16_t(E2M1_LUT[(tid >> 4u) & 0xFu]));
+    barrier();
+
+    uint row_in_wg = tid >> 3u;  // 0..31
+    uint lane8 = tid & 7u;       // 0..7
+    uint row = gl_WorkGroupID.x * 32u + row_in_wg;
+    if (row >= pc.hidden) return;
+
+    U64RO p64 = U64RO(pc.pairs_addr + uint64_t(p) * 32ul);
+    U32RO p32 = U32RO(pc.pairs_addr + uint64_t(p) * 32ul);
+    uint64_t rec_addr = p64.data[0];
+    uint inp_idx = p32.data[2];
+
+    uint nb1 = pc.latent >> 5u; // latent / 32
+    uint64_t w1s_off = uint64_t(pc.hidden) * uint64_t(pc.latent >> 1u);
+    Uvec4RO w_row = Uvec4RO(rec_addr + uint64_t(row) * uint64_t(pc.latent >> 1u));
+    U8RO    s_row = U8RO(rec_addr + w1s_off + uint64_t(row) * uint64_t(nb1));
+    Vec4RO  r_v4  = Vec4RO(pc.r_addr + uint64_t(inp_idx) * uint64_t(pc.r_stride) * 4ul);
+
+    float acc = 0.0;
+    for (uint blk = lane8; blk < nb1; blk += 8u) {
+        uvec4 q = w_row.data[blk];
+        uint sb = uint(s_row.data[blk]);
+        float s1 = e8m0_sc1(sb);
+        float s2 = e8m0_sc2(sb);
+
+        uint v4b = blk * 8u;
+        vec4 p0 = vec4(0.0), p1 = vec4(0.0);
+
+        uint words[4] = uint[4](q.x, q.y, q.z, q.w);
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            uint w = words[wi];
+            vec2 e0 = vec2(s_e2m1x2[ w        & 0xFFu]);
+            vec2 e1 = vec2(s_e2m1x2[(w >>  8u)& 0xFFu]);
+            vec2 e2 = vec2(s_e2m1x2[(w >> 16u)& 0xFFu]);
+            vec2 e3 = vec2(s_e2m1x2[(w >> 24u)& 0xFFu]);
+            p0 = fma(vec4(e0, e1), r_v4.data[v4b + wi * 2u + 0u], p0);
+            p1 = fma(vec4(e2, e3), r_v4.data[v4b + wi * 2u + 1u], p1);
+        }
+        vec4 ps = p0 + p1;
+        float dot = (ps.x + ps.y) + (ps.z + ps.w);
+        acc += (dot * s1) * s2;
+    }
+
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+
+    if (lane8 == 0u) {
+        F32Buf(pc.g_addr + uint64_t(p) * uint64_t(pc.hidden) * 4ul).data[row] = clamped_relu2(acc, pc.clamp_val);
+    }
+}

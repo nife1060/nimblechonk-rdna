@@ -1,0 +1,220 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_realtime_clock : require
+#include "common.glsl"
+
+// MTP Draft-Head Kernels (mtpg.h) for Vulkan 1.4 RDNA 3/4:
+//   mode 0 (mg_in):    Grid (2*B, 1, 1). Block 2*b+s: s=0 rmsnorm(e[b])*ge -> zn[2*b], s=1 rmsnorm(h[b])*gh -> zn[2*b+1]
+//   mode 1 (mg_split): Grid (B, 1, 1).   a[b] = rmsnorm(x[b])*ga; if b==B-1 && d_addr!=0: s = rmsnorm(x[b])*gs
+//   mode 2 (mg_addn):  Grid (1, 1, 1).   r = x + a; f = rmsnorm(r) * g
+//   mode 3 (mg_out):   Grid (1, 1, 1).   m = rmsnorm((routed + shared) + r) * g
+//   mode 4 (mg_route): Grid (1, 1, 1).   route_topk over E <= 1024 logits -> SlabPairs list
+//   mode 5 (mg_gate):  Grid (1, 1, 1).   AMD-coherent MT#7 doorbell wait -> copy H floats src->dst
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t c_addr;
+    uint64_t d_addr;
+    uint64_t e_addr;
+    uint p0;       // H (modes 0,1,2,3,5) or E (mode 4)
+    uint p1;       // B (mode 1) or K (mode 4) or want_seq (mode 5)
+    uint p2;       // maxp (mode 4) or limit_ticks (mode 5)
+    uint p3;       // max_b (mode 4)
+    uint mode;     // 0..5, bit 8: score_space (mode 4)
+    float f0;      // eps (modes 0..3) or routed_scale (mode 4)
+    uint pad;
+} pc;
+
+shared float s_red[8];
+shared float s_key[1024];
+shared float s_sig[1024];
+shared float s_ks[64];
+shared uint  s_ki[64];
+shared uint  s_ok;
+
+float wg_sum(float v) {
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+    float sv = subgroupAdd(v);
+    if (subgroupElect()) s_red[sg] = sv;
+    barrier();
+    float tot = 0.0;
+    for (uint g = 0u; g < nsg; ++g) tot += s_red[g];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint mode = pc.mode & 0xFFu;
+
+    if (mode == 0u) {
+        // mg_in: a=e, b=h, c=ge, d=gh, e=zn, p0=H, f0=eps
+        uint blk = gl_WorkGroupID.x;
+        uint b = blk >> 1u;
+        uint s = blk & 1u;
+        uint H = pc.p0;
+        F32RO  xb = F32RO(((s != 0u) ? pc.b_addr : pc.a_addr) + uint64_t(b) * uint64_t(H) * 4ul);
+        F32RO  gb = F32RO((s != 0u) ? pc.d_addr : pc.c_addr);
+        F32Buf yb = F32Buf(pc.e_addr + uint64_t(blk) * uint64_t(H) * 4ul);
+        float ss = 0.0;
+        for (uint c = tid; c < H; c += 256u) { float v = xb.data[c]; ss = fma(v, v, ss); }
+        float r = inversesqrt(wg_sum(ss) / float(H) + pc.f0);
+        for (uint c = tid; c < H; c += 256u) yb.data[c] = xb.data[c] * r * gb.data[c];
+        return;
+    }
+
+    if (mode == 1u) {
+        // mg_split: a=x, b=ga, c=gs, d=a_out, e=s_out, p0=H, p1=B, f0=eps
+        uint b = gl_WorkGroupID.x;
+        uint H = pc.p0;
+        bool do_s = (pc.e_addr != 0ul) && (b + 1u == pc.p1);
+        F32RO  xb = F32RO(pc.a_addr + uint64_t(b) * uint64_t(H) * 4ul);
+        F32RO  ga = F32RO(pc.b_addr);
+        F32Buf ao = F32Buf(pc.d_addr + uint64_t(b) * uint64_t(H) * 4ul);
+        float ss = 0.0;
+        for (uint c = tid; c < H; c += 256u) { float v = xb.data[c]; ss = fma(v, v, ss); }
+        float r = inversesqrt(wg_sum(ss) / float(H) + pc.f0);
+        for (uint c = tid; c < H; c += 256u) {
+            float vr = xb.data[c] * r;
+            ao.data[c] = vr * ga.data[c];
+            if (do_s) F32Buf(pc.e_addr).data[c] = vr * F32RO(pc.c_addr).data[c];
+        }
+        return;
+    }
+
+    if (mode == 2u) {
+        // mg_addn: a=x, b=a_in, c=g, d=r_out, e=f_out, p0=H, f0=eps
+        uint H = pc.p0;
+        F32RO  xb = F32RO(pc.a_addr);
+        F32RO  ab = F32RO(pc.b_addr);
+        F32RO  gb = F32RO(pc.c_addr);
+        F32Buf rb = F32Buf(pc.d_addr);
+        F32Buf fb = F32Buf(pc.e_addr);
+        float ss = 0.0;
+        for (uint c = tid; c < H; c += 256u) {
+            float v = xb.data[c] + ab.data[c];
+            rb.data[c] = v;
+            ss = fma(v, v, ss);
+        }
+        float r = inversesqrt(wg_sum(ss) / float(H) + pc.f0);
+        for (uint c = tid; c < H; c += 256u) fb.data[c] = rb.data[c] * r * gb.data[c];
+        return;
+    }
+
+    if (mode == 3u) {
+        // mg_out: a=routed, b=shared, c=r, d=g, e=m_out, p0=H, f0=eps
+        uint H = pc.p0;
+        F32RO  rt = F32RO(pc.a_addr);
+        F32RO  sh = F32RO(pc.b_addr);
+        F32RO  rr = F32RO(pc.c_addr);
+        F32RO  gb = F32RO(pc.d_addr);
+        F32Buf mb = F32Buf(pc.e_addr);
+        float ss = 0.0;
+        for (uint c = tid; c < H; c += 256u) {
+            float v = (rt.data[c] + sh.data[c]) + rr.data[c];
+            ss = fma(v, v, ss);
+        }
+        float r = inversesqrt(wg_sum(ss) / float(H) + pc.f0);
+        for (uint c = tid; c < H; c += 256u) {
+            float v = (rt.data[c] + sh.data[c]) + rr.data[c];
+            mb.data[c] = v * r * gb.data[c];
+        }
+        return;
+    }
+
+    if (mode == 4u) {
+        // mg_route: a=logits, b=rbias(or 0), c=rec(u64[E]), d=list(SlabPairs), p0=E, p1=K, p2=maxp, p3=max_b, f0=rscale
+        uint E = pc.p0;
+        uint K = pc.p1;
+        uint maxp = pc.p2;
+        uint maxb = pc.p3;
+        bool score_space = ((pc.mode & 256u) != 0u);
+
+        for (uint e = tid; e < E; e += 256u) {
+            float lv = F32RO(pc.a_addr).data[e];
+            float sg = 1.0 / (1.0 + exp(-lv));
+            float rb = (pc.b_addr != 0ul) ? F32RO(pc.b_addr).data[e] : 0.0;
+            float k = (score_space ? sg : lv) + rb;
+            if (isnan(k)) k = uintBitsToFloat(0x7F800000u); // +inf matches CUDA mtpg.cpp
+            s_key[e] = k;
+            s_sig[e] = sg;
+        }
+        barrier();
+
+        for (uint e = tid; e < E; e += 256u) {
+            float k = s_key[e];
+            uint rank = 0u;
+            for (uint j = 0u; j < E; ++j) {
+                float kj = s_key[j];
+                if (kj > k || (kj == k && j < e)) rank++;
+            }
+            if (rank < K) {
+                s_ks[rank] = s_sig[e];
+                s_ki[rank] = e;
+            }
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float sum = 0.0;
+            for (uint i = 0u; i < K; ++i) sum += s_ks[i];
+            float inv_sum = (sum > 0.0) ? (pc.f0 / sum) : 0.0;
+
+            // SlabPairs layout: u64 rec[maxp], f32 w[maxp], i32 start[maxb+1], i32 total
+            U64Buf out_rec = U64Buf(pc.d_addr);
+            F32Buf out_w   = F32Buf(pc.d_addr + uint64_t(maxp) * 8ul);
+            U32Buf out_st  = U32Buf(pc.d_addr + uint64_t(maxp) * 12ul);
+            U64RO  in_rec  = U64RO(pc.c_addr);
+
+            uint n = 0u;
+            for (uint i = 0u; i < K; ++i) {
+                uint64_t p = in_rec.data[s_ki[i]];
+                if (p == 0ul) continue;
+                out_rec.data[n] = p;
+                out_w.data[n]   = s_ks[i] * inv_sum;
+                n++;
+            }
+            for (uint i = n; i < maxp; ++i) {
+                out_rec.data[i] = 0ul;
+                out_w.data[i]   = 0.0;
+            }
+            out_st.data[0] = 0u;
+            for (uint i = 1u; i <= maxb; ++i) out_st.data[i] = n;
+            out_st.data[maxb + 1u] = n; // total
+        }
+        return;
+    }
+
+    if (mode == 5u) {
+        // mg_gate: a=src(host-mapped), b=dst, c=bell_d, d=res_d, p0=H, p1=want, p2=limit_ticks
+        if (tid == 0u) {
+            U32CohBuf bell = U32CohBuf(pc.c_addr);
+            U32CohBuf res  = U32CohBuf(pc.d_addr);
+            uint64_t t0 = clockRealtimeEXT();
+            uint ok = 0u;
+            for (;;) {
+                uint v = atomicLoad(bell.data[0], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+                if (v == pc.p1) { ok = 1u; break; }
+                uint64_t dt = clockRealtimeEXT() - t0;
+                if (dt >= uint64_t(pc.p2)) break;
+            }
+            atomicStore(res.data[0], 2u * pc.p1 + (ok != 0u ? 0u : 1u),
+                        gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+            s_ok = ok;
+        }
+        barrier();
+        if (s_ok == 0u) return;
+
+        uint H = pc.p0;
+        F32CohBuf src = F32CohBuf(pc.a_addr);
+        F32Buf dst = F32Buf(pc.b_addr);
+        for (uint c = tid; c < H; c += 256u) {
+            dst.data[c] = src.data[c];
+        }
+    }
+}

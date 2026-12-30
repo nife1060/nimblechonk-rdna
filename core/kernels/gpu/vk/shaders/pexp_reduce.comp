@@ -1,0 +1,121 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Deterministic Ordered Rank Reduction + Router Margin Estimator (pexp.h):
+//   mode 0 (reduce):
+//     For token t = gl_WorkGroupID.x, iterates j = tok_off[t] .. tok_off[t+1]-1 in exact rank order:
+//       z = (acc ? Z[t][l] : 0.0) + sum_j (pair_w[j] * Y[pair_idx[j]][l])  (rounded product then sum, no FMA)
+//     Grid: (T, 1, 1), Local: 256 threads.
+//   mode 1 (margins):
+//     For row m = gl_WorkGroupID.x < M, computes routing keys for e = 0..E-1 (E <= 1024),
+//     finds K-th largest key kth_key, computes margin_i = clamp((key[e] - kth_key) * 2^20, -2^30, 2^30),
+//     atomicMax(out[e], margin_i).
+//     Grid: (M, 1, 1), Local: 256 threads.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;  // mode 0: Y [max_pairs][L] | mode 1: logits [M][E]
+    uint64_t b_addr;  // mode 0: Z [T][L]         | mode 1: bias [E] (or 0)
+    uint64_t c_addr;  // mode 0: tok_off [T+1]    | mode 1: out [E] (i32)
+    uint64_t d_addr;  // mode 0: pair_idx [np]    | mode 1: unused
+    uint64_t e_addr;  // mode 0: pair_w [np]      | mode 1: unused
+    uint p0;          // mode 0: L                | mode 1: E (<= 1024)
+    uint p1;          // mode 0: accumulate       | mode 1: K
+    uint p2;          // mode 0: mode=0           | mode 1: score_space (bit 1) | mode=1 (bit 0)
+    uint pad;
+} pc;
+
+shared float s_key[1024];
+shared float s_top[1024];
+
+float sigmoid_f(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint mode = pc.p2 & 1u;
+
+    if (mode == 0u) {
+        uint t = gl_WorkGroupID.x;
+        uint L = pc.p0;
+        uint j0 = U32RO(pc.c_addr).data[t];
+        uint j1 = U32RO(pc.c_addr).data[t + 1u];
+        F32Buf zb = F32Buf(pc.b_addr + uint64_t(t) * uint64_t(L) * 4ul);
+
+        for (uint l = tid; l < L; l += 256u) {
+            float z = (pc.p1 != 0u) ? zb.data[l] : 0.0;
+            for (uint j = j0; j < j1; ++j) {
+                uint pi = U32RO(pc.d_addr).data[j];
+                float w = F32RO(pc.e_addr).data[j];
+                float yv = F32RO(pc.a_addr + uint64_t(pi) * uint64_t(L) * 4ul).data[l];
+                // Separate product then sum (no FMA) to match spec / pexp.h contract
+                float prod = w * yv;
+                z = z + prod;
+            }
+            zb.data[l] = z;
+        }
+        return;
+    }
+
+    // mode 1: pexp_margins
+    uint m = gl_WorkGroupID.x;
+    uint E = pc.p0;
+    uint K = pc.p1;
+    bool score_space = ((pc.p2 & 2u) != 0u);
+    F32RO lg = F32RO(pc.a_addr + uint64_t(m) * uint64_t(E) * 4ul);
+
+    for (uint e = tid; e < E; e += 256u) {
+        float lv = lg.data[e];
+        float bv = (pc.b_addr != 0ul) ? F32RO(pc.b_addr).data[e] : 0.0;
+        float k = score_space ? (sigmoid_f(lv) + bv) : (lv + bv);
+        if (isnan(k)) k = -3.402823466e+38;
+        s_key[e] = k;
+        s_top[e] = k;
+    }
+    barrier();
+
+    // Find K-th largest value using thread 0 partial selection (K <= 16, E <= 1024 -> ~16k ops, < 2 us)
+    if (tid == 0u) {
+        uint kk = min(K, E);
+        for (uint i = 0u; i < kk; ++i) {
+            uint best = i;
+            float bv = s_top[i];
+            for (uint j = i + 1u; j < E; ++j) {
+                if (s_top[j] > bv) {
+                    bv = s_top[j];
+                    best = j;
+                }
+            }
+            float tmp = s_top[i];
+            s_top[i] = s_top[best];
+            s_top[best] = tmp;
+        }
+    }
+    barrier();
+
+    float kth = (K > 0u && K <= E) ? s_top[K - 1u] : -3.402823466e+38;
+    // Write atomicMax of int32 margin in 2^-20 units
+    for (uint e = tid; e < E; e += 256u) {
+        float diff = (s_key[e] - kth) * 1048576.0;
+        diff = clamp(diff, -1073741824.0, 1073741824.0);
+        int mi = int(round(diff));
+        // Signed atomicMax on buffer reference via uint bits? Use I32Buf atomicMax!
+        // Note: GLSL supports atomicMax on int directly; let's declare signed atomic inline?
+        // Actually common.glsl has U32Buf; encode signed int with sign-bit flip for unsigned atomicMax
+        // or simply map in caller! Wait: pexp_margins out[E] is i32, let's use signed I32Buf?
+        // Even better: store biased u32 (mi ^ 0x80000000) in a separate pass? No, let's use I32Buf!
+        // Let's do CAS loop on U32Buf with signed comparison — 100% portable and exact!
+        U32Buf ob = U32Buf(pc.c_addr);
+        uint old_u = ob.data[e];
+        for (;;) {
+            int old_i = int(old_u);
+            if (mi <= old_i) break;
+            uint prev = atomicCompSwap(ob.data[e], old_u, uint(mi));
+            if (prev == old_u) break;
+            old_u = prev;
+        }
+    }
+}

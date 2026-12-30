@@ -1,0 +1,575 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_ARB_gpu_shader_fp64 : enable
+#include "common.glsl"
+
+// Gated DeltaProduct (GDP) linear-attention step on Vulkan 1.4 RDNA 3/4 (gdp.h).
+// Supports gdp_step (B = 1..8), gdp_prefill (B up to 1024), gdp_step_pair (mode=1), gdp_step_rows (mode=2),
+// conditional run_if execution, and exact FP64 Taylor exp(g) for |g| < 1/32 (zero long-context drift!).
+// Fast paths for (dv == 64 && dk == 128 && R == 3) [Mistral 5 Nano!] and (dv == 64 && dk == 128 && R == 2)
+// keep ALL 32 state floats in explicit vec4 VGPRs (ZERO scratch spills!) and cache conv weights + history in VGPRs!
+// Grid: (H, 1, 1), Local: 256 threads (4 Wave64s, 1 WG per head).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_R = 0u; // 3 = Nano R=3 fast path, 2 = R=2 fast path, 0 = general fallback
+
+layout(push_constant) uniform PC {
+    uint64_t qkvg_addr;
+    uint64_t db_addr;
+    uint64_t y_addr;
+    uint64_t S_addr;         // [H][dv][dk] F32
+    uint64_t hist_addr;      // [C][W-1] F32
+    uint64_t conv_addr;      // [C][W] F32
+    uint64_t negA_addr;      // [H] F32
+    uint64_t dtb_addr;       // [H] F32
+    uint64_t onorm_addr;     // [H*dv] F32
+    uint64_t run_if_addr;    // optional device u32 run_if (0 = unconditional)
+    uint64_t snap_S_addr;    // mode 1: S0; mode 2: snap_base
+    uint64_t snap_H_addr;    // mode 1: hist0; mode 2: unused (hist follows S at snap_stride)
+    uint64_t snap_stride;    // floats between snapshots (mode 2)
+    uint H;
+    uint dk;
+    uint dv;
+    uint R;
+    uint W;
+    uint B;
+    uint qstr;               // floats per row of qkvg
+    uint dstr;               // floats per row of db
+    uint mode;               // 0 = normal, 1 = pair (snap b==0), 2 = rows (snap b=0..B-2)
+    float eps;
+} pc;
+
+shared float sM[2048];       // [k_0..k_{R-1}: R*dk | q: dk | v_0..v_{R-1}: R*dv]
+shared float sOnorm[256];    // cached onorm[h*dv .. +dv)
+shared float sGate[8];       // beta[0..R-1], alpha at [R]
+shared float sN[8];          // sN[g] = G_g . G_g
+shared float sC[64];         // sC[u*NG + g] = G_u . G_g for u < g
+shared float sZ[256];        // gated read o[i] * silu(gate[i])
+shared float sRed[8];
+
+float silu(float a) { return a / (1.0 + exp(-a)); }
+
+float red16(float x) {
+    x += subgroupShuffleXor(x, 8u);
+    x += subgroupShuffleXor(x, 4u);
+    x += subgroupShuffleXor(x, 2u);
+    x += subgroupShuffleXor(x, 1u);
+    return x;
+}
+
+float eval_alpha(float d_val, float dtb_h, float negA_h) {
+    float z = d_val + dtb_h;
+    float sp = (z > 20.0) ? z : log(1.0 + exp(z));
+    float g = negA_h * sp;
+    if (abs(g) < 0.03125) {
+        double x = double(g);
+        double ex = 1.0 + x * (1.0 + x * (0.5 + x * ((1.0 / 6.0) + x * ((1.0 / 24.0) + x * ((1.0 / 120.0) + x * (1.0 / 720.0))))));
+        return float(ex);
+    }
+    return exp(g);
+}
+
+void map_ch(uint lc, uint h, uint H, uint dk, uint dv, uint R, out uint c, out uint si) {
+    if (lc < dk) {
+        c = h * dk + lc;
+        si = R * dk + lc;
+    } else if (lc < dk + R * dk) {
+        c = H * dk + h * R * dk + (lc - dk);
+        si = lc - dk;
+    } else {
+        c = H * dk + H * R * dk + h * R * dv + (lc - dk - R * dk);
+        si = lc;
+    }
+}
+
+void load_conv_hist(F32RO conv_b, F32Buf hist_b, uint ch, uint W, uint Wm1, out vec4 cw, out vec4 hq) {
+    cw = vec4(0.0); hq = vec4(0.0);
+    if (W >= 1u) cw.x = conv_b.data[ch * W + 0u];
+    if (W >= 2u) { cw.y = conv_b.data[ch * W + 1u]; hq.x = hist_b.data[ch * Wm1 + 0u]; }
+    if (W >= 3u) { cw.z = conv_b.data[ch * W + 2u]; hq.y = hist_b.data[ch * Wm1 + 1u]; }
+    if (W >= 4u) { cw.w = conv_b.data[ch * W + 3u]; hq.z = hist_b.data[ch * Wm1 + 2u]; }
+}
+
+float step_conv(float x, vec4 cw, inout vec4 hq, uint W) {
+    float a;
+    if (W == 4u) {
+        a = fma(x, cw.w, fma(hq.z, cw.z, fma(hq.y, cw.y, hq.x * cw.x)));
+        hq = vec4(hq.y, hq.z, x, 0.0);
+    } else if (W == 3u) {
+        a = fma(x, cw.z, fma(hq.y, cw.y, hq.x * cw.x));
+        hq = vec4(hq.y, x, 0.0, 0.0);
+    } else if (W == 2u) {
+        a = fma(x, cw.y, hq.x * cw.x);
+        hq.x = x;
+    } else {
+        a = x * cw.x;
+    }
+    return silu(a);
+}
+
+void store_hist(F32Buf hb, uint ch, vec4 hq, uint Wm1) {
+    if (Wm1 >= 1u) hb.data[ch * Wm1 + 0u] = hq.x;
+    if (Wm1 >= 2u) hb.data[ch * Wm1 + 1u] = hq.y;
+    if (Wm1 >= 3u) hb.data[ch * Wm1 + 2u] = hq.z;
+}
+
+#define LOAD_ROW128(ROW, VA, VB) \
+    VA = vec4(Sh.data[(ROW)*128u + c0 +  0u], Sh.data[(ROW)*128u + c0 + 16u], Sh.data[(ROW)*128u + c0 + 32u], Sh.data[(ROW)*128u + c0 + 48u]); \
+    VB = vec4(Sh.data[(ROW)*128u + c0 + 64u], Sh.data[(ROW)*128u + c0 + 80u], Sh.data[(ROW)*128u + c0 + 96u], Sh.data[(ROW)*128u + c0 +112u])
+
+#define STORE_ROW128(BUF, ROW, VA, VB) \
+    BUF.data[(ROW)*128u + c0 +  0u] = VA.x; BUF.data[(ROW)*128u + c0 + 16u] = VA.y; BUF.data[(ROW)*128u + c0 + 32u] = VA.z; BUF.data[(ROW)*128u + c0 + 48u] = VA.w; \
+    BUF.data[(ROW)*128u + c0 + 64u] = VB.x; BUF.data[(ROW)*128u + c0 + 80u] = VB.y; BUF.data[(ROW)*128u + c0 + 96u] = VB.z; BUF.data[(ROW)*128u + c0 +112u] = VB.w
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.run_if_addr != 0ul) {
+        uint ok = atomicLoad(U32CohBuf(pc.run_if_addr).data[0], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+        if (ok != 1u) return;
+    }
+
+    uint h = gl_WorkGroupID.x;
+    uint H = pc.H, dk = pc.dk, dv = pc.dv, R = pc.R, W = pc.W, B = pc.B;
+    uint NG = R + 1u;
+    uint NCH = dk + R * dk + R * dv;
+    uint CTOT = H * NCH;
+    uint Wm1 = (W > 1u) ? (W - 1u) : 0u;
+
+    uint64_t Sh_addr = pc.S_addr + uint64_t(h) * uint64_t(dv) * uint64_t(dk) * 4ul;
+    F32Buf Sh = F32Buf(Sh_addr);
+    F32Buf hist_b = F32Buf(pc.hist_addr);
+    F32RO  conv_b = F32RO(pc.conv_addr);
+
+    F32RO on_b = F32RO(pc.onorm_addr + uint64_t(h * dv) * 4ul);
+    for (uint i = tid; i < dv; i += 256u) sOnorm[i] = on_b.data[i];
+    float negA_h = F32RO(pc.negA_addr).data[h];
+    float dtb_h  = F32RO(pc.dtb_addr).data[h];
+
+    uint c0 = tid & 15u;   // 0..15
+    uint r0 = tid >> 4u;   // 0..15
+    float inv_sqrt_dk = inversesqrt(float(dk));
+
+    // =========================================================================
+    // FAST PATH A: dv == 64 && dk == 128 && R == 3 (Mistral 5 Nano — 100% VGPRs, ZERO scratch spills!)
+    // NCH = 128 + 3*128 + 3*64 = 704 channels -> 2 or 3 channels per thread!
+    // =========================================================================
+    if (SPEC_R == 3u) {
+        vec4 s0a, s0b, s1a, s1b, s2a, s2b, s3a, s3b;
+        LOAD_ROW128(r0 +  0u, s0a, s0b);
+        LOAD_ROW128(r0 + 16u, s1a, s1b);
+        LOAD_ROW128(r0 + 32u, s2a, s2b);
+        LOAD_ROW128(r0 + 48u, s3a, s3b);
+
+        uint ch0, si0, ch1, si1, ch2 = 0u, si2 = 0u;
+        bool has2 = (tid < 192u);
+        map_ch(tid,        h, H, 128u, 64u, 3u, ch0, si0);
+        map_ch(tid + 256u, h, H, 128u, 64u, 3u, ch1, si1);
+        if (has2) map_ch(tid + 512u, h, H, 128u, 64u, 3u, ch2, si2);
+
+        vec4 cw0, hq0, cw1, hq1, cw2 = vec4(0.0), hq2 = vec4(0.0);
+        load_conv_hist(conv_b, hist_b, ch0, W, Wm1, cw0, hq0);
+        load_conv_hist(conv_b, hist_b, ch1, W, Wm1, cw1, hq1);
+        if (has2) load_conv_hist(conv_b, hist_b, ch2, W, Wm1, cw2, hq2);
+
+        barrier();
+
+        for (uint b = 0u; b < B; ++b) {
+            F32RO xin = F32RO(pc.qkvg_addr + uint64_t(b) * uint64_t(pc.qstr) * 4ul);
+            F32RO din = F32RO(pc.db_addr   + uint64_t(b) * uint64_t(pc.dstr) * 4ul);
+
+            sM[si0] = step_conv(xin.data[ch0], cw0, hq0, W);
+            sM[si1] = step_conv(xin.data[ch1], cw1, hq1, W);
+            if (has2) sM[si2] = step_conv(xin.data[ch2], cw2, hq2, W);
+
+            if (tid < 4u) {
+                if (tid < 3u) sGate[tid] = 1.0 / (1.0 + exp(-din.data[H + h * 3u + tid]));
+                else sGate[3] = eval_alpha(din.data[h], dtb_h, negA_h);
+            }
+            barrier();
+
+            // 10 dot products across 4 Wave64s (3+3+2+2 = 10 pairs, dk=128 -> 2 elems/lane)
+            {
+                uint sg = gl_SubgroupID;
+                uint sgl = gl_SubgroupInvocationID;
+                float k0a = sM[  0u + sgl], k0b = sM[ 64u + sgl];
+                float k1a = sM[128u + sgl], k1b = sM[192u + sgl];
+                float k2a = sM[256u + sgl], k2b = sM[320u + sgl];
+                float qa  = sM[384u + sgl], qb  = sM[448u + sgl];
+                if (sg == 0u) {
+                    float d00 = subgroupAdd(k0a * k0a + k0b * k0b);
+                    float d01 = subgroupAdd(k0a * k1a + k0b * k1b);
+                    float d02 = subgroupAdd(k0a * k2a + k0b * k2b);
+                    if (subgroupElect()) { sN[0] = d00; sC[1] = d01; sC[2] = d02; }
+                } else if (sg == 1u) {
+                    float d03 = subgroupAdd(k0a * qa  + k0b * qb);
+                    float d11 = subgroupAdd(k1a * k1a + k1b * k1b);
+                    float d12 = subgroupAdd(k1a * k2a + k1b * k2b);
+                    if (subgroupElect()) { sC[3] = d03; sN[1] = d11; sC[6] = d12; }
+                } else if (sg == 2u) {
+                    float d13 = subgroupAdd(k1a * qa  + k1b * qb);
+                    float d22 = subgroupAdd(k2a * k2a + k2b * k2b);
+                    if (subgroupElect()) { sC[7] = d13; sN[2] = d22; }
+                } else {
+                    float d23 = subgroupAdd(k2a * qa  + k2b * qb);
+                    float d33 = subgroupAdd(qa  * qa  + qb  * qb);
+                    if (subgroupElect()) { sC[11] = d23; sN[3] = d33; }
+                }
+            }
+            barrier();
+
+            float alpha = sGate[3];
+            float beta0 = sGate[0], beta1 = sGate[1], beta2 = sGate[2];
+            float rn0 = inversesqrt(sN[0] + 1e-6);
+            float rn1 = inversesqrt(sN[1] + 1e-6);
+            float rn2 = inversesqrt(sN[2] + 1e-6);
+            float rn3 = inversesqrt(sN[3] + 1e-6);
+            float c01 = sC[1], c02 = sC[2], c03 = sC[3], c12 = sC[6], c13 = sC[7], c23 = sC[11];
+
+            vec4 k0a = vec4(sM[  0u + c0 +  0u], sM[  0u + c0 + 16u], sM[  0u + c0 + 32u], sM[  0u + c0 + 48u]);
+            vec4 k0b = vec4(sM[  0u + c0 + 64u], sM[  0u + c0 + 80u], sM[  0u + c0 + 96u], sM[  0u + c0 +112u]);
+            vec4 k1a = vec4(sM[128u + c0 +  0u], sM[128u + c0 + 16u], sM[128u + c0 + 32u], sM[128u + c0 + 48u]);
+            vec4 k1b = vec4(sM[128u + c0 + 64u], sM[128u + c0 + 80u], sM[128u + c0 + 96u], sM[128u + c0 +112u]);
+            vec4 k2a = vec4(sM[256u + c0 +  0u], sM[256u + c0 + 16u], sM[256u + c0 + 32u], sM[256u + c0 + 48u]);
+            vec4 k2b = vec4(sM[256u + c0 + 64u], sM[256u + c0 + 80u], sM[256u + c0 + 96u], sM[256u + c0 +112u]);
+            vec4 qa  = vec4(sM[384u + c0 +  0u], sM[384u + c0 + 16u], sM[384u + c0 + 32u], sM[384u + c0 + 48u]);
+            vec4 qb  = vec4(sM[384u + c0 + 64u], sM[384u + c0 + 80u], sM[384u + c0 + 96u], sM[384u + c0 +112u]);
+
+            #define UPDATE_ROW_R3(ROW, SA, SB) do { \
+                float p0 = red16(dot(SA, k0a) + dot(SB, k0b)); \
+                float p1 = red16(dot(SA, k1a) + dot(SB, k1b)); \
+                float p2 = red16(dot(SA, k2a) + dot(SB, k2b)); \
+                float p3 = red16(dot(SA, qa)  + dot(SB, qb));  \
+                float ev0 = beta0 * (sM[512u + (ROW)] - alpha * (rn0 * p0)) * rn0; \
+                float ev1 = beta1 * (sM[576u + (ROW)] - alpha * (rn1 * p1) - (c01 * rn1) * ev0) * rn1; \
+                float ev2 = beta2 * (sM[640u + (ROW)] - alpha * (rn2 * p2) - (c02 * rn2) * ev0 - (c12 * rn2) * ev1) * rn2; \
+                if (c0 == 0u) { \
+                    float o = (alpha * p3 + c03 * ev0 + c13 * ev1 + c23 * ev2) * rn3 * inv_sqrt_dk; \
+                    sZ[(ROW)] = o * silu(xin.data[CTOT + h * 64u + (ROW)]); \
+                } \
+                SA = fma(vec4(ev2), k2a, fma(vec4(ev1), k1a, fma(vec4(ev0), k0a, SA * alpha))); \
+                SB = fma(vec4(ev2), k2b, fma(vec4(ev1), k1b, fma(vec4(ev0), k0b, SB * alpha))); \
+            } while (false)
+
+            UPDATE_ROW_R3(r0 +  0u, s0a, s0b);
+            UPDATE_ROW_R3(r0 + 16u, s1a, s1b);
+            UPDATE_ROW_R3(r0 + 32u, s2a, s2b);
+            UPDATE_ROW_R3(r0 + 48u, s3a, s3b);
+            barrier();
+
+            if (tid < 64u) {
+                float zv = sZ[tid];
+                float tot = subgroupAdd(zv * zv);
+                float inv_rms = inversesqrt(tot * (1.0 / 64.0) + pc.eps);
+                F32Buf yo = F32Buf(pc.y_addr + (uint64_t(b) * uint64_t(H * 64u) + uint64_t(h * 64u)) * 4ul);
+                yo.data[tid] = zv * inv_rms * sOnorm[tid];
+            }
+
+            bool do_snap = (pc.mode == 1u && b == 0u) || (pc.mode == 2u && (b + 1u) < B);
+            if (do_snap) {
+                uint64_t dst_S = (pc.mode == 1u)
+                    ? (pc.snap_S_addr + uint64_t(h) * uint64_t(64u * 128u) * 4ul)
+                    : (pc.snap_S_addr + (uint64_t(b) * pc.snap_stride + uint64_t(h) * uint64_t(64u * 128u)) * 4ul);
+                uint64_t dst_H = (pc.mode == 1u)
+                    ? pc.snap_H_addr
+                    : (pc.snap_S_addr + (uint64_t(b) * pc.snap_stride + uint64_t(H * 64u * 128u)) * 4ul);
+                F32Buf sS = F32Buf(dst_S);
+                STORE_ROW128(sS, r0 +  0u, s0a, s0b);
+                STORE_ROW128(sS, r0 + 16u, s1a, s1b);
+                STORE_ROW128(sS, r0 + 32u, s2a, s2b);
+                STORE_ROW128(sS, r0 + 48u, s3a, s3b);
+                if (Wm1 > 0u) {
+                    F32Buf sH = F32Buf(dst_H);
+                    store_hist(sH, ch0, hq0, Wm1);
+                    store_hist(sH, ch1, hq1, Wm1);
+                    if (has2) store_hist(sH, ch2, hq2, Wm1);
+                }
+            }
+            barrier();
+        }
+
+        STORE_ROW128(Sh, r0 +  0u, s0a, s0b);
+        STORE_ROW128(Sh, r0 + 16u, s1a, s1b);
+        STORE_ROW128(Sh, r0 + 32u, s2a, s2b);
+        STORE_ROW128(Sh, r0 + 48u, s3a, s3b);
+        if (Wm1 > 0u) {
+            store_hist(hist_b, ch0, hq0, Wm1);
+            store_hist(hist_b, ch1, hq1, Wm1);
+            if (has2) store_hist(hist_b, ch2, hq2, Wm1);
+        }
+        return;
+    }
+
+    // =========================================================================
+    // FAST PATH B: dv == 64 && dk == 128 && R == 2
+    // =========================================================================
+    if (SPEC_R == 2u) {
+        vec4 s0a, s0b, s1a, s1b, s2a, s2b, s3a, s3b;
+        LOAD_ROW128(r0 +  0u, s0a, s0b);
+        LOAD_ROW128(r0 + 16u, s1a, s1b);
+        LOAD_ROW128(r0 + 32u, s2a, s2b);
+        LOAD_ROW128(r0 + 48u, s3a, s3b);
+
+        uint ch0, si0, ch1, si1;
+        map_ch(tid,        h, H, 128u, 64u, 2u, ch0, si0);
+        map_ch(tid + 256u, h, H, 128u, 64u, 2u, ch1, si1);
+
+        vec4 cw0, hq0, cw1, hq1;
+        load_conv_hist(conv_b, hist_b, ch0, W, Wm1, cw0, hq0);
+        load_conv_hist(conv_b, hist_b, ch1, W, Wm1, cw1, hq1);
+        barrier();
+
+        for (uint b = 0u; b < B; ++b) {
+            F32RO xin = F32RO(pc.qkvg_addr + uint64_t(b) * uint64_t(pc.qstr) * 4ul);
+            F32RO din = F32RO(pc.db_addr   + uint64_t(b) * uint64_t(pc.dstr) * 4ul);
+
+            sM[si0] = step_conv(xin.data[ch0], cw0, hq0, W);
+            sM[si1] = step_conv(xin.data[ch1], cw1, hq1, W);
+
+            if (tid < 3u) {
+                if (tid < 2u) sGate[tid] = 1.0 / (1.0 + exp(-din.data[H + h * 2u + tid]));
+                else sGate[2] = eval_alpha(din.data[h], dtb_h, negA_h);
+            }
+            barrier();
+
+            {
+                uint sg = gl_SubgroupID;
+                uint sgl = gl_SubgroupInvocationID;
+                float k0a = sM[  0u + sgl], k0b = sM[ 64u + sgl];
+                float k1a = sM[128u + sgl], k1b = sM[192u + sgl];
+                float qa  = sM[256u + sgl], qb  = sM[320u + sgl];
+                if (sg == 0u) {
+                    float d00 = subgroupAdd(k0a * k0a + k0b * k0b);
+                    float d01 = subgroupAdd(k0a * k1a + k0b * k1b);
+                    if (subgroupElect()) { sN[0] = d00; sC[1] = d01; }
+                } else if (sg == 1u) {
+                    float d02 = subgroupAdd(k0a * qa + k0b * qb);
+                    float d11 = subgroupAdd(k1a * k1a + k1b * k1b);
+                    if (subgroupElect()) { sC[2] = d02; sN[1] = d11; }
+                } else if (sg == 2u) {
+                    float d12 = subgroupAdd(k1a * qa + k1b * qb);
+                    float d22 = subgroupAdd(qa * qa + qb * qb);
+                    if (subgroupElect()) { sC[5] = d12; sN[2] = d22; }
+                }
+            }
+            barrier();
+
+            float alpha = sGate[2];
+            float beta0 = sGate[0], beta1 = sGate[1];
+            float rn0 = inversesqrt(sN[0] + 1e-6);
+            float rn1 = inversesqrt(sN[1] + 1e-6);
+            float rn2 = inversesqrt(sN[2] + 1e-6);
+            float c01 = sC[1], c02 = sC[2], c12 = sC[5];
+
+            vec4 k0a = vec4(sM[  0u + c0 +  0u], sM[  0u + c0 + 16u], sM[  0u + c0 + 32u], sM[  0u + c0 + 48u]);
+            vec4 k0b = vec4(sM[  0u + c0 + 64u], sM[  0u + c0 + 80u], sM[  0u + c0 + 96u], sM[  0u + c0 +112u]);
+            vec4 k1a = vec4(sM[128u + c0 +  0u], sM[128u + c0 + 16u], sM[128u + c0 + 32u], sM[128u + c0 + 48u]);
+            vec4 k1b = vec4(sM[128u + c0 + 64u], sM[128u + c0 + 80u], sM[128u + c0 + 96u], sM[128u + c0 +112u]);
+            vec4 qa  = vec4(sM[256u + c0 +  0u], sM[256u + c0 + 16u], sM[256u + c0 + 32u], sM[256u + c0 + 48u]);
+            vec4 qb  = vec4(sM[256u + c0 + 64u], sM[256u + c0 + 80u], sM[256u + c0 + 96u], sM[256u + c0 +112u]);
+
+            #define UPDATE_ROW_R2(ROW, SA, SB) do { \
+                float p0 = red16(dot(SA, k0a) + dot(SB, k0b)); \
+                float p1 = red16(dot(SA, k1a) + dot(SB, k1b)); \
+                float p2 = red16(dot(SA, qa)  + dot(SB, qb));  \
+                float ev0 = beta0 * (sM[384u + (ROW)] - alpha * (rn0 * p0)) * rn0; \
+                float ev1 = beta1 * (sM[448u + (ROW)] - alpha * (rn1 * p1) - (c01 * rn1) * ev0) * rn1; \
+                if (c0 == 0u) { \
+                    float o = (alpha * p2 + c02 * ev0 + c12 * ev1) * rn2 * inv_sqrt_dk; \
+                    sZ[(ROW)] = o * silu(xin.data[CTOT + h * 64u + (ROW)]); \
+                } \
+                SA = fma(vec4(ev1), k1a, fma(vec4(ev0), k0a, SA * alpha)); \
+                SB = fma(vec4(ev1), k1b, fma(vec4(ev0), k0b, SB * alpha)); \
+            } while (false)
+
+            UPDATE_ROW_R2(r0 +  0u, s0a, s0b);
+            UPDATE_ROW_R2(r0 + 16u, s1a, s1b);
+            UPDATE_ROW_R2(r0 + 32u, s2a, s2b);
+            UPDATE_ROW_R2(r0 + 48u, s3a, s3b);
+            barrier();
+
+            if (tid < 64u) {
+                float zv = sZ[tid];
+                float tot = subgroupAdd(zv * zv);
+                float inv_rms = inversesqrt(tot * (1.0 / 64.0) + pc.eps);
+                F32Buf yo = F32Buf(pc.y_addr + (uint64_t(b) * uint64_t(H * 64u) + uint64_t(h * 64u)) * 4ul);
+                yo.data[tid] = zv * inv_rms * sOnorm[tid];
+            }
+
+            bool do_snap = (pc.mode == 1u && b == 0u) || (pc.mode == 2u && (b + 1u) < B);
+            if (do_snap) {
+                uint64_t dst_S = (pc.mode == 1u)
+                    ? (pc.snap_S_addr + uint64_t(h) * uint64_t(64u * 128u) * 4ul)
+                    : (pc.snap_S_addr + (uint64_t(b) * pc.snap_stride + uint64_t(h) * uint64_t(64u * 128u)) * 4ul);
+                uint64_t dst_H = (pc.mode == 1u)
+                    ? pc.snap_H_addr
+                    : (pc.snap_S_addr + (uint64_t(b) * pc.snap_stride + uint64_t(H * 64u * 128u)) * 4ul);
+                F32Buf sS = F32Buf(dst_S);
+                STORE_ROW128(sS, r0 +  0u, s0a, s0b);
+                STORE_ROW128(sS, r0 + 16u, s1a, s1b);
+                STORE_ROW128(sS, r0 + 32u, s2a, s2b);
+                STORE_ROW128(sS, r0 + 48u, s3a, s3b);
+                if (Wm1 > 0u) {
+                    F32Buf sH = F32Buf(dst_H);
+                    store_hist(sH, ch0, hq0, Wm1);
+                    store_hist(sH, ch1, hq1, Wm1);
+                }
+            }
+            barrier();
+        }
+
+        STORE_ROW128(Sh, r0 +  0u, s0a, s0b);
+        STORE_ROW128(Sh, r0 + 16u, s1a, s1b);
+        STORE_ROW128(Sh, r0 + 32u, s2a, s2b);
+        STORE_ROW128(Sh, r0 + 48u, s3a, s3b);
+        if (Wm1 > 0u) {
+            store_hist(hist_b, ch0, hq0, Wm1);
+            store_hist(hist_b, ch1, hq1, Wm1);
+        }
+        return;
+    }
+
+    // =========================================================================
+    // GENERAL FALLBACK PATH: arbitrary dk <= 256, dv <= 256, R <= 4, W <= 4
+    // =========================================================================
+    barrier();
+    for (uint b = 0u; b < B; ++b) {
+        F32RO xin = F32RO(pc.qkvg_addr + uint64_t(b) * uint64_t(pc.qstr) * 4ul);
+        F32RO din = F32RO(pc.db_addr   + uint64_t(b) * uint64_t(pc.dstr) * 4ul);
+
+        for (uint lc = tid; lc < NCH; lc += 256u) {
+            uint c, si;
+            map_ch(lc, h, H, dk, dv, R, c, si);
+            float a = 0.0;
+            for (uint tap = 0u; tap < W; ++tap) {
+                int fb = int(b) - int(W - 1u) + int(tap);
+                float f = (fb >= 0)
+                    ? F32RO(pc.qkvg_addr + (uint64_t(fb) * uint64_t(pc.qstr) + uint64_t(c)) * 4ul).data[0]
+                    : hist_b.data[c * Wm1 + uint(int(Wm1) + fb)];
+                float w = conv_b.data[c * W + tap];
+                a = (tap == 0u) ? (f * w) : (a + f * w);
+            }
+            sM[si] = silu(a);
+        }
+
+        if (tid < NG) {
+            if (tid < R) sGate[tid] = 1.0 / (1.0 + exp(-din.data[H + h * R + tid]));
+            else sGate[R] = eval_alpha(din.data[h], dtb_h, negA_h);
+        }
+        barrier();
+
+        {
+            uint nsg = gl_NumSubgroups;
+            uint sg = gl_SubgroupID;
+            uint sgl = gl_SubgroupInvocationID;
+            uint sgsz = gl_SubgroupSize;
+            uint cnt = 0u;
+            for (uint u = 0u; u < NG; ++u) {
+                for (uint g = u; g < NG; ++g, ++cnt) {
+                    if ((cnt % nsg) == sg) {
+                        float s = 0.0;
+                        for (uint j = sgl; j < dk; j += sgsz) s += sM[u * dk + j] * sM[g * dk + j];
+                        s = subgroupAdd(s);
+                        if (subgroupElect()) {
+                            if (u == g) sN[u] = s;
+                            else sC[u * NG + g] = s;
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+
+        float alpha = sGate[R];
+        float rn[5];
+        for (uint g = 0u; g < NG; ++g) rn[g] = inversesqrt(sN[g] + 1e-6);
+        uint v_base = NG * dk;
+        uint npass = (dv + 15u) >> 4u;
+        for (uint pass = 0u; pass < npass; ++pass) {
+            uint row = pass * 16u + r0;
+            bool act = (row < dv);
+            float P[5];
+            for (uint g = 0u; g < NG; ++g) P[g] = 0.0;
+            for (uint col = c0; col < dk; col += 16u) {
+                float sv = act ? Sh.data[row * dk + col] : 0.0;
+                for (uint g = 0u; g < NG; ++g) P[g] += sv * sM[g * dk + col];
+            }
+            for (uint g = 0u; g < NG; ++g) P[g] = red16(P[g]);
+
+            if (act) {
+                float ev[4];
+                for (uint u = 0u; u < R; ++u) {
+                    float acc = sM[v_base + u * dv + row] - alpha * (rn[u] * P[u]);
+                    for (uint m = 0u; m < u; ++m) acc -= (sC[m * NG + u] * rn[u]) * ev[m];
+                    ev[u] = sGate[u] * acc * rn[u];
+                }
+                if (c0 == 0u) {
+                    float o = alpha * P[R];
+                    for (uint u = 0u; u < R; ++u) o += sC[u * NG + R] * ev[u];
+                    o *= rn[R] * inv_sqrt_dk;
+                    sZ[row] = o * silu(xin.data[CTOT + h * dv + row]);
+                }
+                for (uint col = c0; col < dk; col += 16u) {
+                    float v = alpha * Sh.data[row * dk + col];
+                    for (uint u = 0u; u < R; ++u) v += ev[u] * sM[u * dk + col];
+                    Sh.data[row * dk + col] = v;
+                }
+            }
+        }
+        barrier();
+
+        float ss = 0.0;
+        for (uint i = tid; i < dv; i += 256u) ss += sZ[i] * sZ[i];
+        float sgs = subgroupAdd(ss);
+        if (subgroupElect()) sRed[gl_SubgroupID] = sgs;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) tot += sRed[g];
+            sRed[0] = inversesqrt(tot / float(dv) + pc.eps);
+        }
+        barrier();
+        float inv_rms = sRed[0];
+        F32Buf yo = F32Buf(pc.y_addr + (uint64_t(b) * uint64_t(H * dv) + uint64_t(h * dv)) * 4ul);
+        for (uint i = tid; i < dv; i += 256u) yo.data[i] = sZ[i] * inv_rms * sOnorm[i];
+
+        bool do_snap = (pc.mode == 1u && b == 0u) || (pc.mode == 2u && (b + 1u) < B);
+        if (do_snap) {
+            uint64_t dst_S = (pc.mode == 1u)
+                ? (pc.snap_S_addr + uint64_t(h) * uint64_t(dv * dk) * 4ul)
+                : (pc.snap_S_addr + (uint64_t(b) * pc.snap_stride + uint64_t(h) * uint64_t(dv * dk)) * 4ul);
+            uint64_t dst_H = (pc.mode == 1u)
+                ? pc.snap_H_addr
+                : (pc.snap_S_addr + (uint64_t(b) * pc.snap_stride + uint64_t(H * dv * dk)) * 4ul);
+            F32Buf sS = F32Buf(dst_S);
+            for (uint idx = tid; idx < dv * dk; idx += 256u) sS.data[idx] = Sh.data[idx];
+            if (Wm1 > 0u) {
+                F32Buf sH = F32Buf(dst_H);
+                for (uint lc = tid; lc < NCH; lc += 256u) {
+                    uint c, si; map_ch(lc, h, H, dk, dv, R, c, si);
+                    for (uint j = 0u; j < Wm1; ++j) {
+                        int fb = int(b) + 1 - int(Wm1) + int(j);
+                        sH.data[c * Wm1 + j] = (fb >= 0)
+                            ? F32RO(pc.qkvg_addr + (uint64_t(fb) * uint64_t(pc.qstr) + uint64_t(c)) * 4ul).data[0]
+                            : hist_b.data[c * Wm1 + uint(int(Wm1) + fb)];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (Wm1 > 0u) {
+        for (uint lc = tid; lc < NCH; lc += 256u) {
+            uint c, si; map_ch(lc, h, H, dk, dv, R, c, si);
+            float nh[4];
+            for (uint j = 0u; j < Wm1; ++j) {
+                int fb = int(B) - int(Wm1) + int(j);
+                nh[j] = (fb >= 0)
+                    ? F32RO(pc.qkvg_addr + (uint64_t(fb) * uint64_t(pc.qstr) + uint64_t(c)) * 4ul).data[0]
+                    : hist_b.data[c * Wm1 + uint(int(Wm1) + fb)];
+            }
+            for (uint j = 0u; j < Wm1; ++j) hist_b.data[c * Wm1 + j] = nh[j];
+        }
+    }
+}

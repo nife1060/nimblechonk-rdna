@@ -1,9 +1,13 @@
 # Build outputs
 /build/
 build_*/
+build-*/
 *.o
+*.obj
 *.a
 *.so
+*.exe
+*.spv
 __pycache__/
 handling/web-svelte/node_modules/
 handling/web-svelte/.svelte-kit/

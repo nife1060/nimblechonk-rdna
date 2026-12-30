@@ -1,8 +1,10 @@
 // updater.cpp — GitHub Release checker, `nimblechonk update`, and consented startup auto-updater.
 #include "update/updater.h"
 
+#ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -193,6 +195,9 @@ void maybe_handle_startup_update(const NimbleConfig& cfg, const std::string& roo
             return;
         }
         setenv("NIMBLECHONK_UPDATED", "1", 1);
+#ifdef _WIN32
+        fprintf(stderr, "[update] Update built; please restart nimblechonk.exe to use %s.\n", r.latest_version.c_str());
+#else
         std::string new_bin = root_dir + "/build/nimblechonk";
         std::vector<char*> new_argv;
         new_argv.reserve((size_t)argc + 1);
@@ -203,6 +208,7 @@ void maybe_handle_startup_update(const NimbleConfig& cfg, const std::string& roo
         execv(new_bin.c_str(), new_argv.data());
         // If execv fails, continue running current binary
         fprintf(stderr, "[update] execv failed; continuing with current binary.\n");
+#endif
     } else {
         fprintf(stderr, "[update] NimbleChonk %s is available (current v%s). Run `nimblechonk update` to upgrade.\n",
                 r.latest_version.c_str(), r.current_version.c_str());

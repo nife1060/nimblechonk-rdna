@@ -1,0 +1,146 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Exact MSB-first 4x8-bit Radix Top-K Selection (attn.h):
+//   Total order: score descending, ties -> lower index wins, -0.0 == +0.0, NaN -> -inf.
+//   Outputs sel[b][0..topk) in ASCENDING index order!
+//   If L <= topk, writes identity 0..L-1.
+// Grid: (B, 1, 1), Local: 256 threads.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint64_t scores_addr; // [B][max_ctx] F32
+    uint64_t sel_addr;    // [B][topk] I32
+    uint pos0;
+    uint max_ctx;
+    uint topk;
+    uint pad;
+} pc;
+
+shared uint s_hist[256];
+shared uint s_prefix;
+shared uint s_rem;
+shared uint s_eq_take;
+shared uint s_out_pos;
+shared uint s_sg_cnt[8];
+
+uint score_key(float v) {
+    if (isnan(v)) return 0u; // NaN ranks lowest (like -inf)
+    if (v == 0.0) v = 0.0;   // -0.0 == +0.0
+    uint u = floatBitsToUint(v);
+    return ((u & 0x80000000u) != 0u) ? ~u : (u | 0x80000000u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.x;
+    uint L = pc.pos0 + b + 1u;
+    uint K = pc.topk;
+    U32Buf sel = U32Buf(pc.sel_addr + uint64_t(b) * uint64_t(K) * 4ul);
+
+    if (L <= K) {
+        for (uint j = tid; j < L; j += 256u) sel.data[j] = j;
+        return;
+    }
+
+    F32RO sc = F32RO(pc.scores_addr + uint64_t(b) * uint64_t(pc.max_ctx) * 4ul);
+    if (tid == 0u) {
+        s_prefix = 0u;
+        s_rem = K;
+    }
+    barrier();
+
+    // 4 passes x 8 bits (MSB to LSB) to find the exact 32-bit threshold key
+    for (int pass = 3; pass >= 0; --pass) {
+        uint shift = uint(pass * 8);
+        uint mask_hi = (pass == 3) ? 0u : (~0u << (shift + 8u));
+        uint want_hi = s_prefix;
+
+        s_hist[tid] = 0u;
+        barrier();
+
+        for (uint j = tid; j < L; j += 256u) {
+            uint k = score_key(sc.data[j]);
+            if ((k & mask_hi) == want_hi) {
+                uint bin = (k >> shift) & 0xFFu;
+                atomicAdd(s_hist[bin], 1u);
+            }
+        }
+        barrier();
+
+        if (tid == 0u) {
+            uint rem = s_rem;
+            uint chosen = 0u;
+            for (int bin = 255; bin >= 0; --bin) {
+                uint c = s_hist[bin];
+                if (c >= rem) {
+                    chosen = uint(bin);
+                    s_eq_take = rem; // how many items equal to the final key we need
+                    break;
+                }
+                rem -= c;
+            }
+            s_prefix = want_hi | (chosen << shift);
+            s_rem = rem;
+        }
+        barrier();
+    }
+
+    // Write indices in ascending order j = 0..L-1:
+    //   take all j with key > thresh, plus the first s_eq_take indices with key == thresh!
+    uint thresh = s_prefix;
+    if (tid == 0u) s_out_pos = 0u;
+    barrier();
+
+    // Count eq taken so far across chunks of 256 indices in strict ascending order
+    uint eq_left = s_eq_take;
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+
+    for (uint base = 0u; base < L; base += 256u) {
+        uint j = base + tid;
+        bool gt = false, eq = false;
+        if (j < L) {
+            uint k = score_key(sc.data[j]);
+            gt = (k > thresh);
+            eq = (k == thresh);
+        }
+
+        // First assign rank among eq items in this 256-chunk
+        uvec4 beq = subgroupBallot(eq);
+        uint eq_sg = subgroupBallotBitCount(beq);
+        uint eq_ex = subgroupBallotExclusiveBitCount(beq);
+        if (subgroupElect()) s_sg_cnt[sg] = eq_sg;
+        barrier();
+        uint eq_before = 0u;
+        for (uint g = 0u; g < sg; ++g) eq_before += s_sg_cnt[g];
+        uint eq_tot_chunk = eq_before;
+        for (uint g = sg; g < nsg; ++g) eq_tot_chunk += s_sg_cnt[g];
+
+        bool take = gt || (eq && (eq_before + eq_ex) < eq_left);
+        eq_left = (eq_left > eq_tot_chunk) ? (eq_left - eq_tot_chunk) : 0u;
+
+        // Compact taken indices in strict ascending order into sel[]
+        uvec4 btk = subgroupBallot(take);
+        uint tk_sg = subgroupBallotBitCount(btk);
+        uint tk_ex = subgroupBallotExclusiveBitCount(btk);
+        barrier();
+        if (subgroupElect()) s_sg_cnt[sg] = tk_sg;
+        barrier();
+        uint tk_before = 0u;
+        for (uint g = 0u; g < sg; ++g) tk_before += s_sg_cnt[g];
+        uint pos = s_out_pos + tk_before + tk_ex;
+        if (take && pos < K) {
+            sel.data[pos] = j;
+        }
+        barrier();
+        if (tid == 0u) {
+            uint chunk_tk = 0u;
+            for (uint g = 0u; g < nsg; ++g) chunk_tk += s_sg_cnt[g];
+            s_out_pos += chunk_tk;
+        }
+        barrier();
+    }
+}
